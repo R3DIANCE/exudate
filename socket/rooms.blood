@@ -1,0 +1,126 @@
+/// Connections, and rooms to talk to many of them.
+namespace exudate.socket
+
+/// What your app does with its connections. It is called on the thread of [[serve_sockets]], one call
+/// at a time. Send with [[Rooms]].
+pub shareable service Sockets {
+    /// A connection is open. `who` is the body your route answered with, see [[Gate]].
+    fn opened(id: u64, who: str)
+    fn message(id: u64, m: Message)
+    fn closed(id: u64, code: u16)
+}
+
+/// Sending. It can be used from everywhere, also from routes. A connection that is gone is ignored.
+pub shareable service Rooms {
+    fn send(id: u64, m: Message)
+    /// Sends to everyone in the room.
+    fn publish(room: str, m: Message)
+    fn join(room: str, id: u64)
+    /// A connection that closes leaves its rooms by itself.
+    fn leave(room: str, id: u64)
+    fn hang_up(id: u64, code: u16)
+    fn connected() -> u64
+    /// Closes all connections and ends [[serve_sockets]].
+    fn stop()
+    /// For the layers of this package.
+    fn arrive(move a: Arrival) -> bool
+    fn collect(move waker: Option<std.sys.Waker>) -> Work
+    fn count(n: u64)
+}
+
+/// A connection fresh from the web server.
+pub struct Arrival { priv fd: i32, priv early: Vec<u8>, priv who: str }
+
+priv enum Order {
+    Send { id: u64, m: Message },
+    Publish { room: str, m: Message },
+    Join { room: str, id: u64 },
+    Leave { room: str, id: u64 },
+    Close { id: u64, code: u16 },
+}
+
+/// What waits for the thread with the connections.
+pub struct Work { priv orders: Vec<Order> = [], priv arrivals: Vec<Arrival> = [], priv stop: bool = false }
+
+pub struct RoomsConfig {
+    /// More connections are turned away with 503.
+    pub most: u64 = 10_000,
+    /// Longer messages close the connection with 1009.
+    pub max_message: u64 = 65_536,
+    /// When a client reads so slowly that this many bytes wait for it, it is dropped.
+    pub max_waiting: u64 = 1_048_576,
+    /// Seconds of silence after which a client is asked whether it is still there. After twice that
+    /// time it is dropped.
+    pub idle: u64 = 30,
+}
+
+pub layer Rooms.Live(cfg: RoomsConfig): Rooms {
+    let work: std.sync.Mutex<Work> = std.sync.Mutex.new<Work>(Work {})
+    let bell: std.sync.Mutex<Vec<std.sys.Waker>> = std.sync.Mutex.new<Vec<std.sys.Waker>>([])
+    defer hush(move bell)
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn send(id: u64, m: Message) { order(work, bell, .Send { id, m: m.clone() }) }
+    fn publish(room: str, m: Message) { order(work, bell, .Publish { room: room.clone(), m: m.clone() }) }
+    fn join(room: str, id: u64) { order(work, bell, .Join { room: room.clone(), id }) }
+    fn leave(room: str, id: u64) { order(work, bell, .Leave { room: room.clone(), id }) }
+    fn hang_up(id: u64, code: u16) { order(work, bell, .Close { id, code }) }
+    fn connected() -> u64 { open.load(.Relaxed) }
+    fn stop() {
+        work.with { mut w => w.stop = true }
+        ring(bell)
+    }
+    fn arrive(move a: Arrival) -> bool {
+        let taken = work.with { mut w =>
+            let fits = !w.stop && open.load(.Relaxed) + w.arrivals.len() < cfg.most
+            if fits { w.arrivals.push(move a) }
+            fits
+        }
+        ring(bell)
+        taken
+    }
+    fn collect(move waker: Option<std.sys.Waker>) -> Work {
+        set_bell(bell, move waker)
+        work.with { mut w =>
+            let stop = w.stop
+            std.mem.replace(mut w, Work { stop })
+        }
+    }
+    fn count(n: u64) { open.store(n, .Relaxed) }
+}
+
+priv fn order(work: std.sync.Mutex<Work>, bell: std.sync.Mutex<Vec<std.sys.Waker>>, move o: Order) {
+    let first = work.with { mut w =>
+        w.orders.push(move o)
+        w.orders.len() == 1
+    }
+    // The others are found together with the first.
+    if first { ring(bell) }
+}
+
+/// Wakes the thread with the connections. The bell is rung outside of the lock.
+priv fn ring(bell: std.sync.Mutex<Vec<std.sys.Waker>>) {
+    let one: Option<std.sys.Waker> = bell.with { b => if b.len() > 0 { .Some(b[0].share()) } else { .None } }
+    match move one {
+        .Some(w) => {
+            w.wake()
+            std.sys.Waker.release(move w)
+        }
+        .None => {}
+    }
+}
+
+priv fn set_bell(bell: std.sync.Mutex<Vec<std.sys.Waker>>, move waker: Option<std.sys.Waker>) {
+    match move waker {
+        .Some(w) => {
+            let old: Vec<std.sys.Waker> = bell.with { mut b => std.mem.replace(mut b, [move w]) }
+            release_all(move old)
+        }
+        .None => {}
+    }
+}
+
+priv fn hush(move bell: std.sync.Mutex<Vec<std.sys.Waker>>) { release_all(bell.into_inner()) }
+
+priv fn release_all(move all: Vec<std.sys.Waker>) {
+    for w in move all { std.sys.Waker.release(move w) }
+}

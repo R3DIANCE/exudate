@@ -1,0 +1,172 @@
+namespace exudate.socket
+
+fn from_client(op: u8, body: [u8], fin: bool = true) -> Vec<u8> { http.ws_encode_frame(fin, op, body, .Some([1u8, 2, 3, 4])).view_of().to_vec() }
+
+test "the accept key is the one of RFC 6455" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert accept_key("short") is .None
+    assert accept_key("") is .None
+}
+
+test "messages arrive whole, however the network cuts them" {
+    let stream: Vec<u8> = []
+    stream.append_copy(from_client(1, "he", false))
+    stream.append_copy(from_client(9, "beat"))
+    stream.append_copy(from_client(0, "llo"))
+    stream.append_copy(from_client(2, [0u8, 255]))
+    stream.append_copy(from_client(8, [3u8, 232]))
+    let want: Vec<PeerEvent> = [.Got(.Text("hello")), .Got(.Binary([0u8, 255])), .Closed { code: 1000 }]
+    for size in [1u64, 3, 7, 1000] {
+        let p = Peer.new(100)
+        let events: Vec<PeerEvent> = []
+        let at: u64 = 0
+        while at < stream.len() {
+            let end = std.num.min(at + size, stream.len())
+            p.receive(stream[at..end], mut events)
+            at = end
+        }
+        assert events == want
+        // The pong, and the close sent back.
+        assert p.pending() == [138u8, 4, 98, 101, 97, 116, 136, 2, 3, 232]
+        assert !p.is_over()
+        p.sent(10)
+        assert p.is_over()
+    }
+}
+
+fn closes_with(frames: [u8]) -> u16 {
+    let p = Peer.new(200)
+    let events: Vec<PeerEvent> = []
+    p.receive(frames, mut events)
+    match events.len() { 1 => match events[0] { .Closed { code } => code, _ => 0 }, _ => 0 }
+}
+
+test "rules of the protocol are enforced" {
+    let unmasked = http.ws_encode_frame(true, 1, "x", .None)
+    assert closes_with(unmasked.view_of()) == 1002
+    assert closes_with(from_client(0, "x")) == 1002
+    assert closes_with(from_client(3, "x")) == 1002
+    assert closes_with(from_client(9, "x", false)) == 1002
+    assert closes_with(from_client(1, "x".repeat(201))) == 1009
+    assert closes_with(from_client(1, [255u8, 254])) == 1002 || closes_with(from_client(1, [255u8, 254])) == 1007
+    let two = from_client(1, "a", false)
+    two.append_copy(from_client(1, "b"))
+    assert closes_with(two) == 1002
+    let long = from_client(1, "x".repeat(150), false)
+    long.append_copy(from_client(0, "x".repeat(150)))
+    assert closes_with(long) == 1009
+    let split = from_client(1, [0xc3u8], false)
+    split.append_copy(from_client(0, [0x28u8]))
+    assert closes_with(split) == 1007
+}
+
+test "random bytes never break the reader" {
+    let rng = std.rand.seeded(3)
+    for _ in 0..300 {
+        let p = Peer.new(500)
+        let events: Vec<PeerEvent> = []
+        for _ in 0..20 {
+            let bytes: Vec<u8> = [ (rng.next() & 0xff).to_u8() for _ in 0..rng.below(40) ]
+            p.receive(bytes, mut events)
+        }
+        assert p.rx.len() < 2_000
+        assert p.pending().len() < 100_000
+    }
+}
+
+/// Repeats what it hears to everyone in the room, and says who came.
+layer Chat: Sockets needs { Rooms } {
+    fn opened(id: u64, who: str) {
+        Rooms.join("all", id)
+        Rooms.publish("all", .Text("$who is here"))
+    }
+    fn message(id: u64, m: Message) { if m is .Text(t) && t == "bye" { Rooms.hang_up(id, 1000) } else { Rooms.publish("all", m) } }
+    fn closed(id: u64, code: u16) {}
+}
+
+layer Door: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/ws", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        match req.header("X-Name") { .Some(n) => http.Response.text(200, n), .None => http.problem(401, "Who are you?") }
+    }
+}
+
+fn hear(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let e = c.next_event(std.sys.Clock.now() + 5_000_000_000) catch { _ => return "error" }
+    match e { .Some(.Message(.Text(t))) => t, .Some(.Closed(_)) => "closed", _ => "other" }
+}
+
+shareable service Shift { fn over() }
+
+layer Night: http.Ticker, Shift {
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn on_tick(now_ms: u64) -> http.TickAction { if done.load(.Acquire) { .Stop } else { .Continue } }
+    fn over() { done.store(true, .Release) }
+}
+
+fn dial(port: u16, name: str) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
+    http.WsConn.connect("ws://127.0.0.1:$port/ws", [("X-Name", name.clone())], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+}
+
+fn talk(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, Rooms } fails { http.WsConnError } {
+    let heard: Vec<str> = []
+    let ada = dial(port, "ada")?
+    defer ada.abort()
+    heard.push(hear(mut ada))
+    let bob = dial(port, "bob")?
+    defer bob.abort()
+    heard.push(hear(mut ada))
+    heard.push(hear(mut bob))
+    let soon = std.sys.Clock.now() + 5_000_000_000
+    ada.send_text("hi", soon)?
+    heard.push(hear(mut ada))
+    heard.push(hear(mut bob))
+    // Bigger than one read, and than what the socket takes at once.
+    let big = "z".repeat(60_000)
+    ada.send_text(big, soon)?
+    heard.push("${hear(mut bob).len()}")
+    let _ = hear(mut ada)
+    heard.push("${Rooms.connected()}")
+    bob.send_text("bye", soon)?
+    heard.push(hear(mut bob))
+    heard
+}
+
+test "two clients talk to each other over real sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Rooms.Live(RoomsConfig {}), Chat, Door, http.Exchange.FromApp, Gate(GateConfig {}), Night, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let client = fork {
+                defer Shift.over()
+                talk(port)?
+            }
+            let sockets = fork { serve_sockets(RoomsConfig {})? }
+            let served: Option<()> = try http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 })
+            Rooms.stop()
+            let ended = sockets.join()
+            let heard = client.join()?
+            assert served is .Some(_)
+            assert ended.is_ok()
+            assert heard == ["ada is here", "bob is here", "bob is here", "hi", "hi", "60000", "2", "closed"]
+        }
+    }
+}
+
+test "the gate asks the app, and turns pages of other sites away" {
+    provide { std.sys.Host, Rooms.Live(RoomsConfig {}), Door, http.Exchange.FromApp, Gate(GateConfig { allow: ["https://ok.example"] }) } {
+        let key = "Sec-WebSocket-Key"
+        let ask = http.TestReq.get("/ws").host("a.example").header("Upgrade", "websocket").header("Connection", "keep-alive, Upgrade").header("Sec-WebSocket-Version", "13")
+        let good = ask.clone().header(key, "dGhlIHNhbXBsZSBub25jZQ==")
+        assert http.call_exchange(good.clone()).status == 401
+        assert http.call_exchange(good.clone().header("X-Name", "ada").header("Origin", "https://evil.example")).status == 403
+        assert http.call_exchange(ask.clone().header("X-Name", "ada")).status == 400
+        assert http.call_exchange(http.TestReq.get("/ws").header("X-Name", "ada")).status == 200
+        let opened = http.call_exchange(good.clone().header("X-Name", "ada").header("Origin", "https://a.example"))
+        assert opened.status == 101
+        assert opened.header("Sec-WebSocket-Accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert http.call_exchange(good.clone().header("X-Name", "ada").header("Origin", "https://ok.example")).status == 101
+    }
+}

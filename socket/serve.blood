@@ -1,0 +1,286 @@
+/// Taking connections over from the web server, and serving them.
+namespace exudate.socket
+
+pub struct GateConfig {
+    /// The route that becomes a WebSocket.
+    pub path: str = "/ws",
+    /// Other origins whose pages may connect, such as `https://app.example`. Browsers do not protect
+    /// WebSockets the way they protect other calls, so pages of other sites are refused.
+    pub allow: Vec<str> = [],
+}
+
+/// Turns requests for a WebSocket on `path` into connections. Provide it over `http.Exchange.FromApp`.
+///
+/// Your app first answers `path` like any GET, so all its layers apply: sign-in, limits, sessions. An
+/// answer from 200 to 299 opens the connection, and its body, at most 1000 bytes, is the `who` that
+/// [[Sockets.opened]] gets. Any other answer goes back to the client.
+pub layer Gate(move cfg: GateConfig): http.Exchange needs { http.Exchange, Rooms, std.sys.Net } {
+    let names: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new<Map<u64, str>>(Map.new<u64, str>())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.Exchange.routes(mut b)? }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { http.Exchange.check_head(meta, req) }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let path: [u8] = cfg.path
+        if req.path() != path || req.header("Upgrade") is .None { return http.Exchange.handle(meta, mut req, body) }
+        let accept = check_upgrade(req, cfg.allow)
+        let answer = http.Exchange.handle(meta, mut req, body)
+        let key = match accept { .Ok(k) => k.clone(), .Err(refusal) => return .Reply(refusal.reply.clone()) }
+        let who = ""
+        match move answer {
+            .Reply(r) => {
+                if r.status < 200 || r.status > 299 { return .Reply(move r) }
+                who = std.text.from_utf8_lossy(r.body.as_bytes())
+            }
+            other => return other,
+        }
+        if who.len() > 1_000 { return .Reply(http.problem(500, "")) }
+        let head = try {
+            http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", key)?
+        } catch { _ => return .Reply(http.problem(500, "")) }
+        names.with { mut n =>
+            // Names of upgrades that never happened.
+            if n.len() > 1_000 { n.clear() }
+            n.insert(meta.request_id, move who)
+        }
+        .Upgrade { head, flight: http.FlightId.new(meta.request_id) }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { http.Exchange.on_send(meta, mut head) }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { http.Exchange.pull(meta, flight, mut out) }
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.Exchange.pipe_chunk(meta, flight, chunk, done, mut out)
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { http.Exchange.on_close(meta, reason) }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let who = names.with { mut n => n.remove(flight.raw()) }
+        if who is .None { return http.Exchange.on_upgrade(meta, flight, move detached) }
+        let (_, fd, early) = detached.into_raw()
+        if !Rooms.arrive(Arrival { fd, early: early.view_of().to_vec(), who: who ?? "" }) { close_raw(fd) }
+        .None
+    }
+}
+
+priv struct Refusal { reply: http.Response }
+
+priv fn refuse(status: u16, why: str) -> Refusal { Refusal { reply: http.problem(status, why) } }
+
+/// The accept key for a proper upgrade.
+priv fn check_upgrade(req: http.Request, allow: Vec<str>) -> Result<str, Refusal> {
+    if req.method() != .Get { return .Err(refuse(405, "Use GET.")) }
+    if !has_word(req.header("Upgrade") ?? "", "websocket") || !has_word(req.header("Connection") ?? "", "upgrade") {
+        return .Err(refuse(400, "This is not a WebSocket request."))
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+        return .Err(Refusal { reply: http.problem(426, "Only version 13 is supported.").with_header("Sec-WebSocket-Version", "13") })
+    }
+    if req.header("Origin") is .Some(origin) {
+        let cut = std.text.find(origin, "://") ?? 0
+        let same = cut > 0 && origin[cut + 3..].clone().eq_ignore_ascii_case(req.header("Host") ?? "")
+        if !same && !allow.contains(origin) { return .Err(refuse(403, "The request comes from another site.")) }
+    }
+    match accept_key(req.header("Sec-WebSocket-Key") ?? "") {
+        .Some(k) => .Ok(k),
+        .None => .Err(refuse(400, "The Sec-WebSocket-Key is not valid.")),
+    }
+}
+
+priv fn has_word(list: str, word: str) -> bool {
+    for part in list.split(",") { if part.trim().eq_ignore_ascii_case(word) { return true } }
+    false
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(fd)) catch { _ => {} } }
+
+priv struct Conn {
+    id: u64,
+    fd: i32,
+    peer: Peer,
+    heard: u64,
+    asked: bool = false,
+    /// Whether the poller tells us when there is room to write.
+    writing: bool = false,
+    dead: bool = false,
+    told: bool = false,
+}
+
+priv struct Hall {
+    conns: Vec<Conn> = [],
+    at: Map<u64, u64> = Map.new<u64, u64>(),
+    rooms: exudate.kit.Topics = exudate.kit.Topics.new(),
+    next_id: u64 = 1,
+}
+
+/// Serves the connections until [[Rooms.stop]]. Run it as a task next to `http.serve_exchange`:
+///
+///     scope {
+///         let sockets = fork { exudate.socket.serve_sockets(exudate.socket.RoomsConfig {})? }
+///         http.serve_exchange(8080)?
+///         exudate.socket.Rooms.stop()
+///         sockets.join()?
+///     }
+pub fn serve_sockets(cfg: RoomsConfig) needs { Rooms, Sockets, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let work = Rooms.collect(.Some(poller.waker(std.sys.WAKE_TOKEN)?))
+    let hall = Hall {}
+    defer leave_hall(mut hall)
+    let ready: Vec<std.sys.PollEvent> = []
+    let buffer = std.bytes.Bytes.with_capacity(65_536)
+    let swept = std.sys.Clock.now()
+    let stopping: Option<u64> = .None
+    while true {
+        let now = std.sys.Clock.now()
+        for a in work.arrivals { hall.welcome(cfg, a, now, mut poller) }
+        for o in work.orders { hall.obey(o) }
+        if work.stop && stopping is .None {
+            stopping = .Some(now)
+            for i in 0..hall.conns.len() { hall.conns[i].peer.close(1001) }
+        }
+        if stopping is .Some(since) && (hall.conns.len() == 0 || now > since + 2_000_000_000) { return }
+        if now > swept + 1_000_000_000 {
+            hall.sweep(cfg, now)
+            swept = now
+        }
+        hall.write_all(cfg, mut poller)
+        hall.bury(mut poller)
+        Rooms.count(hall.conns.len())
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(1_000_000_000))?
+        let heard = std.sys.Clock.now()
+        for e in ready { if e.token != std.sys.WAKE_TOKEN { hall.read(e.token.raw, mut buffer, heard) } }
+        work = Rooms.collect(.None)
+    }
+}
+
+priv fn leave_hall(mut h: Hall) needs { std.sys.Net, Sockets, Rooms } {
+    for i in 0..h.conns.len() {
+        close_raw(h.conns[i].fd)
+        if !h.conns[i].told { Sockets.closed(h.conns[i].id, 1001) }
+    }
+    h.conns.clear()
+    Rooms.count(0)
+}
+
+priv fn Hall.welcome(mut h: Hall, cfg: RoomsConfig, a: Arrival, now: u64, mut poller: std.sys.Poller) needs { Sockets, std.sys.Net, std.sys.Poll } {
+    let id = h.next_id
+    h.next_id += 1
+    let known = try std.sys.Poll.register(mut poller, a.fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))
+    if known.is_err() { return close_raw(a.fd) }
+    h.at.insert(id, h.conns.len())
+    h.conns.push(Conn { id, fd: a.fd, peer: Peer.new(cfg.max_message), heard: now })
+    Sockets.opened(id, a.who)
+    if a.early.len() > 0 { h.take_in(h.conns.len() - 1, a.early) }
+}
+
+priv fn Hall.obey(mut h: Hall, o: Order) {
+    match o {
+        .Send { id, m } => { if h.at.get_cloned(id) is .Some(i) { h.conns[i].peer.send(m) } }
+        .Close { id, code } => { if h.at.get_cloned(id) is .Some(i) { h.conns[i].peer.close(code) } }
+        .Join { room, id } => { if h.at.get_cloned(id) is .Some(_) { let _ = h.rooms.join(room, id) } }
+        .Leave { room, id } => { let _ = h.rooms.leave(room, id) }
+        .Publish { room, m } => {
+            let frame = encode(m)
+            let members = h.rooms.members(room)
+            for k in 0..members.len() {
+                if h.at.get_cloned(members[k]) is .Some(i) { h.conns[i].peer.send_encoded(frame.view_of()) }
+            }
+        }
+    }
+}
+
+priv fn Hall.read(mut h: Hall, id: u64, mut buffer: std.bytes.Bytes, now: u64) needs { Sockets, std.sys.Net } {
+    let .Some(i) = h.at.get_cloned(id) else { return }
+    h.conns[i].heard = now
+    h.conns[i].asked = false
+    let fd = std.os.from_raw(h.conns[i].fd)
+    buffer.clear()
+    let got = try std.sys.Net.recv_upto(fd, mut buffer, 65_536)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => if n == 0 { h.conns[i].dead = true } else { h.take_in(i, buffer.view_of()) },
+        .Err(e) => { if !may_retry(e) { h.conns[i].dead = true } }
+    }
+}
+
+priv fn may_retry(e: std.sys.IoError) -> bool { e.kind == std.sys.IoKind.WouldBlock || e.is_interrupted() }
+
+priv fn Hall.take_in(mut h: Hall, i: u64, bytes: [u8]) needs { Sockets } {
+    let events: Vec<PeerEvent> = []
+    h.conns[i].peer.receive(bytes, mut events)
+    let id = h.conns[i].id
+    for e in events {
+        match e {
+            .Got(m) => Sockets.message(id, m),
+            .Closed { code } => {
+                h.conns[i].told = true
+                Sockets.closed(id, code)
+            }
+        }
+    }
+}
+
+/// Sends what fits. A client that does not read is dropped once too much waits for it.
+priv fn Hall.write_all(mut h: Hall, cfg: RoomsConfig, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..h.conns.len() {
+        if h.conns[i].dead { continue }
+        let fd = std.os.from_raw(h.conns[i].fd)
+        let go = true
+        while go && h.conns[i].peer.tx.len() > 0 {
+            let sent = try std.sys.Net.send_from(fd, h.conns[i].peer.tx, 0)
+            match sent {
+                .Ok(n) => {
+                    h.conns[i].peer.sent(n)
+                    if n == 0 { go = false }
+                }
+                .Err(e) => {
+                    go = false
+                    if !may_retry(e) { h.conns[i].dead = true }
+                }
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        let waiting = h.conns[i].peer.tx.len()
+        if waiting > cfg.max_waiting || h.conns[i].peer.is_over() { h.conns[i].dead = true }
+        if !h.conns[i].dead && (waiting > 0) != h.conns[i].writing {
+            h.conns[i].writing = waiting > 0
+            let want = if waiting > 0 { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            let changed = try std.sys.Poll.modify(mut poller, h.conns[i].fd, std.sys.Token { raw: h.conns[i].id }, want)
+            if changed.is_err() { h.conns[i].dead = true }
+        }
+    }
+}
+
+/// Asks silent clients for a sign of life, and drops those that give none.
+priv fn Hall.sweep(mut h: Hall, cfg: RoomsConfig, now: u64) {
+    let idle = std.num.max(cfg.idle, 1u64) * 1_000_000_000
+    for i in 0..h.conns.len() {
+        let silent = now - std.num.min(now, h.conns[i].heard)
+        if silent > idle * 2 { h.conns[i].dead = true }
+        if silent > idle && !h.conns[i].asked {
+            h.conns[i].asked = true
+            h.conns[i].peer.ping()
+        }
+    }
+}
+
+/// Removes the connections that are over.
+priv fn Hall.bury(mut h: Hall, mut poller: std.sys.Poller) needs { Sockets, std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < h.conns.len() {
+        if !h.conns[i].dead {
+            i += 1
+            continue
+        }
+        let id = h.conns[i].id
+        let fd = h.conns[i].fd
+        let told = h.conns[i].told
+        std.sys.Poll.deregister(mut poller, fd) catch { _ => {} }
+        close_raw(fd)
+        let _ = h.rooms.leave_all(id)
+        let _ = h.at.remove(id)
+        let _ = h.conns.swap_remove(i) ?? return
+        if i < h.conns.len() { h.at.insert(h.conns[i].id, i) }
+        if !told { Sockets.closed(id, 1006) }
+    }
+}

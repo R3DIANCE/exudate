@@ -1,0 +1,10 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "exudate.data", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", rev: "@SHA@", path: "data" }, caps: [.Clock] }
+    ]
+}

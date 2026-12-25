@@ -1,0 +1,138 @@
+/// The server's side of one WebSocket (RFC 6455), without a socket: bytes in, messages out.
+///
+/// Compression is not offered, so clients do not use it.
+namespace exudate.socket
+
+@derive(Eq, Show)
+pub enum Message {
+    Text(str),
+    Binary(Vec<u8>),
+}
+
+@derive(Eq, Show)
+pub enum PeerEvent {
+    Got(Message),
+    /// The other side closed, or broke the rules. 1005 stands for a close without a code.
+    Closed { code: u16 },
+}
+
+pub struct Peer {
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv max_message: u64,
+    /// The parts of a message that came so far, and its opcode, or 0.
+    priv part: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv part_op: u8 = 0,
+    priv closed_in: bool = false,
+    priv closed_out: bool = false,
+}
+
+pub fn Peer.new(max_message: u64) -> Peer { Peer { max_message: std.num.max(max_message, 125u64) } }
+
+/// Bytes waiting to be sent.
+pub fn Peer.pending(p: Peer) -> [u8] from { p } { p.tx.view_of() }
+
+pub fn Peer.sent(mut p: Peer, n: u64) { p.tx.consume(n) }
+
+/// Whether both sides have closed and everything is sent.
+pub fn Peer.is_over(p: Peer) -> bool { p.closed_in && p.closed_out && p.tx.len() == 0 }
+
+pub fn Peer.send(mut p: Peer, m: Message) {
+    match m {
+        .Text(t) => p.frame(1, t),
+        .Binary(b) => p.frame(2, b),
+    }
+}
+
+pub fn Peer.ping(mut p: Peer) { p.frame(9, "") }
+
+/// Asks the other side to close. 1000 is a normal end, 1001 a server that stops, 1008 a broken rule.
+pub fn Peer.close(mut p: Peer, code: u16) {
+    if p.closed_out { return }
+    let body: [u8; 2] = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    p.frame(8, body)
+    p.closed_out = true
+}
+
+/// Appends a frame made by [[encode]].
+pub fn Peer.send_encoded(mut p: Peer, frame: [u8]) { if !p.closed_out { p.tx.push_bytes(frame) } }
+
+/// One message as the bytes every connection gets, so that it is built once for a whole room.
+pub fn encode(m: Message) -> std.bytes.Bytes {
+    match m {
+        .Text(t) => http.ws_encode_frame(true, 1, t, .None),
+        .Binary(b) => http.ws_encode_frame(true, 2, b, .None),
+    }
+}
+
+priv fn Peer.frame(mut p: Peer, op: u8, body: [u8]) {
+    if !p.closed_out { http.ws_encode_frame_into(mut p.tx, true, op, body, .None) }
+}
+
+/// Takes in what came from the network and adds what it means to `events`. Answers pings and closes.
+pub fn Peer.receive(mut p: Peer, bytes: [u8], mut events: Vec<PeerEvent>) {
+    if p.closed_in { return }
+    p.rx.push_bytes(bytes)
+    while !p.closed_in {
+        match http.ws_decode_frame(p.rx.view_of(), p.max_message) {
+            .Incomplete => return,
+            .TooLarge { .. } => p.break_off(1009, mut events),
+            .Malformed => p.break_off(1002, mut events),
+            .Frame { frame, consumed } => {
+                p.rx.consume(consumed)
+                if frame.masked { p.take_frame(frame, mut events) } else { p.break_off(1002, mut events) }
+            }
+        }
+    }
+}
+
+priv fn Peer.take_frame(mut p: Peer, f: http.WsFrame, mut events: Vec<PeerEvent>) {
+    match f.opcode {
+        0 => {
+            if p.part_op == 0 { return p.break_off(1002, mut events) }
+            if p.part.len() + f.payload.len() > p.max_message { return p.break_off(1009, mut events) }
+            p.part.push_bytes(f.payload)
+            if f.fin {
+                let whole = p.part.view_of().to_vec()
+                let op = p.part_op
+                p.part.clear()
+                p.part_op = 0
+                p.deliver(op, move whole, mut events)
+            }
+        }
+        1 | 2 => {
+            if p.part_op != 0 { return p.break_off(1002, mut events) }
+            if f.fin { return p.deliver(f.opcode, f.payload.clone(), mut events) }
+            p.part.push_bytes(f.payload)
+            p.part_op = f.opcode
+        }
+        8 => {
+            let code: u16 = if f.payload.len() >= 2 { f.payload[0].to_u16() << 8 | f.payload[1].to_u16() } else { 1005 }
+            p.close(if code == 1005 { 1000 } else { code })
+            p.closed_in = true
+            events.push(.Closed { code })
+        }
+        // Somebody who sends pings without reading the answers must not fill the memory.
+        9 => { if p.tx.len() < 65_536 { p.frame(10, f.payload) } }
+        _ => {}
+    }
+}
+
+priv fn Peer.deliver(mut p: Peer, op: u8, move whole: Vec<u8>, mut events: Vec<PeerEvent>) {
+    if op == 2 { return events.push(.Got(.Binary(move whole))) }
+    let text = std.text.from_utf8(whole) catch { _ => return p.break_off(1007, mut events) }
+    events.push(.Got(.Text(move text)))
+}
+
+priv fn Peer.break_off(mut p: Peer, code: u16, mut events: Vec<PeerEvent>) {
+    p.close(code)
+    p.closed_in = true
+    events.push(.Closed { code })
+}
+
+/// The `Sec-WebSocket-Accept` for a key, or `None` when the key is not 16 bytes in Base64.
+pub fn accept_key(key: str) -> Option<str> {
+    let raw = std.enc.base64_decode_vec(key, .Standard) catch { _ => return .None }
+    if raw.len() != 16 { return .None }
+    .Some(std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard))
+}

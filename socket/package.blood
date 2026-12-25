@@ -1,0 +1,17 @@
+/// WebSockets for servers built with Blood's http: messages to one connection or to everyone in a
+/// room, the sign-in of your app for each new connection, and limits on size, number and idle time.
+/// TLS ends at your proxy.
+Package {
+    name: "exudate.socket"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate.kit" }
+    ]
+    batches: [
+        Batch { name: "socket", include: ["socket/*.blood"], exclude: ["socket/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["socket/*_tests.blood"] }
+    ]
+}
