@@ -1,0 +1,37 @@
+# Which functions of the server use the processor. Only started by hand; the numbers are not for comparing.
+name: profile
+on:
+  workflow_dispatch:
+    inputs:
+      way: { default: "ring" }
+      path: { default: "/baseline11?a=13&b=42" }
+      flags: { description: "More flags for the compiler", default: "" }
+permissions: { contents: read }
+env: { BLOOD: 0.0.23 }
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with symbols
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=/usr/bin/clang-18
+          blood pkg fetch
+          blood build arena.main --release --symbols ${{ inputs.flags }} -o server
+          . arena/pins.env
+          curl -fsSL --retry 5 -o dataset.json "https://raw.githubusercontent.com/http-arena/HttpArena/$HTTPARENA/data/dataset.json"
+          sudo apt-get update -qq; sudo apt-get install -y -qq wrk linux-tools-common "linux-tools-$(uname -r)" >/dev/null
+      - name: Sample
+        run: |
+          perf=$(ls /usr/lib/linux-tools*/*/perf | tail -1)
+          taskset -c 0 ./server 8080 dataset.json ${{ inputs.way }} & sleep 1
+          taskset -c 2,3 wrk -t2 -c64 -d25s "http://127.0.0.1:8080${{ inputs.path }}" & sleep 1
+          sudo "$perf" record -q -F 2999 -e cpu-clock:u -o flat.data -p "$(pgrep -x server)" -- sleep 10
+          sudo "$perf" record -q -F 999 -e cpu-clock:u --call-graph dwarf,16384 -o deep.data -p "$(pgrep -x server)" -- sleep 4
+          wait %2
+          echo "== flat"; sudo "$perf" report -i flat.data --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -110 | cut -c1-200
+          echo "== with callees"; sudo "$perf" report -i deep.data --children -g none --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -110 | cut -c1-200
+          kill %1
