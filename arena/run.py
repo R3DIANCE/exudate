@@ -4,7 +4,7 @@
 
 Every round measures every entry once, in an order that shifts from round to round and turns around
 every second time, so that a machine that gets slower or faster hits all entries alike.
-An entry like `exudate@COMMIT` is that commit of exudate.
+An entry like `exudate@COMMIT` is that commit of exudate, and `exudate@COMMIT:bare` its server started as `server bare`.
 """
 import json, os, pathlib, platform, re, shutil, subprocess, sys, time
 
@@ -18,7 +18,7 @@ def run(*cmd, **kw): return subprocess.run(cmd, cwd=arena, text=True, **kw)
 def folder(entry):
     """The folder in frameworks/ of an entry; made from arena/entry for one of ours."""
     if not entry.startswith("exudate@"): return entry
-    commit = entry.split("@")[1]
+    commit = entry.split("@")[1].split(":")[0]
     name = "exudate-" + commit[:10]
     to = arena / "frameworks" / name
     if not to.exists():
@@ -26,6 +26,9 @@ def folder(entry):
         d = to / "Dockerfile"
         d.write_text(re.sub("ARG EXUDATE=.*", f"ARG EXUDATE={commit}", d.read_text()))
     return name
+
+
+def entry_args(entry): return entry.split(":")[1] if ":" in entry else ""
 
 
 def cores():
@@ -70,7 +73,7 @@ for r in range(rounds):
     for e in order:
         shutil.rmtree(arena / "results-hosts/exudate", ignore_errors=True)
         t = time.time()
-        p = run("./scripts/benchmark.sh", names[e], profile, "--save", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p = run("./scripts/benchmark.sh", names[e], profile, "--save", env=dict(env, FRAMEWORK_CMD_ARGS=entry_args(e)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         got = {f"{profile}-{f.parent.name}": json.loads(f.read_text()) for f in (arena / "results-hosts/exudate").glob(f"{profile}/*/*.json")}
         if got: rows[e].append(got)
         else:

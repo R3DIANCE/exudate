@@ -6,6 +6,7 @@ on:
       entries: { description: "Entries; exudate@COMMIT is a commit of this repository", default: "exudate@main" }
       profiles: { description: "JSON list of profiles", default: '["baseline","limited-conn","async","latency-1m","latency-10k","connections-1m","json","json-comp"]' }
       rounds: { default: "3" }
+      perf: { description: "Seconds to sample each entry after the baseline profile; 0 is off", default: "0" }
       validate: { description: "Run HttpArena's validation first", type: boolean, default: true }
 permissions: { contents: read }
 concurrency: { group: arena }
@@ -51,6 +52,10 @@ jobs:
       - name: Measure
         env: { ENTRIES: "${{ inputs.entries }}", PROFILE: "${{ matrix.profile }}", ROUNDS: "${{ inputs.rounds }}" }
         run: python3 -u arena/run.py ../ha "$PROFILE" "$ROUNDS" "$PROFILE.json" $ENTRIES
+      - name: Where the time goes
+        if: inputs.perf != '0' && matrix.profile == 'baseline'
+        env: { ENTRIES: "${{ inputs.entries }}", SECONDS_EACH: "${{ inputs.perf }}" }
+        run: bash arena/perf.sh ../ha "$SECONDS_EACH" $ENTRIES
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "${{ matrix.profile }}", path: "${{ matrix.profile }}.json" }
