@@ -7,6 +7,8 @@ pub struct Access {
     priv includes: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
 }
 
+pub fn Access.new() -> Access { Access {} }
+
 pub fn Access.grant(mut a: Access, role: str, permission: str) { a.grants.push_entry(role.clone(), permission.clone()) }
 
 /// Lets `role` do everything `other` may do.

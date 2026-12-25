@@ -1,0 +1,131 @@
+/// Layers for running a server: health, timings, uniform errors and files.
+namespace exudate
+
+/// What stands in the way of taking requests. Parts of the app report here, and `/readyz` shows it.
+pub service Ready {
+    /// Says that `part` does not work. The reason is for logs: replies only name the part.
+    fn down(part: str, reason: str)
+    fn up(part: str)
+    /// The parts that are down, with their reasons.
+    fn problems() -> Vec<(str, str)>
+}
+
+pub layer Ready.Live: Ready {
+    let parts: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new<Vec<(str, str)>>([])
+    fn down(part: str, reason: str) {
+        parts.with { mut p =>
+            p.retain({ x => x.0 != part })
+            p.push((part.clone(), reason.clone()))
+        }
+    }
+    fn up(part: str) { parts.with { mut p => p.retain({ x => x.0 != part }) } }
+    fn problems() -> Vec<(str, str)> { parts.with { p => p.clone() } }
+}
+
+pub struct HealthConfig {
+    /// Answers 200 as long as the process answers at all.
+    pub live: str = "/livez",
+    /// Answers 503 while something in [[Ready]] is down, so that a load balancer stops sending. Call
+    /// `Ready.down("server", "stopping")` some seconds before you stop.
+    pub ready: str = "/readyz",
+}
+
+/// Answers health checks before anything else can. Place it around sign-in and limits.
+pub layer Health(move cfg: HealthConfig): http.App needs { http.App, Ready } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let get = req.method() == .Get || req.method() == .Head
+        if get && same(req.path(), cfg.live) {
+            return http.Response.json(200, HealthReply { status: "ok" }).with_header("Cache-Control", "no-store")
+        }
+        if get && same(req.path(), cfg.ready) {
+            let down = [p.0.clone() for p in Ready.problems()]
+            let status: u16 = if down.len() == 0 { 200 } else { 503 }
+            let r = HealthReply { status: if down.len() == 0 { "ok" } else { "down" }, down: move down }
+            return http.Response.json(status, r).with_header("Cache-Control", "no-store")
+        }
+        http.App.handle(mut req)
+    }
+}
+
+@derive(std.Json)
+priv struct HealthReply { status: str, down: Vec<str> = [] }
+
+priv fn same(a: [u8], b: [u8]) -> bool { a.len > 0 && a == b }
+
+/// Adds how long everything inside it took, as `Server-Timing: <name>;dur=<ms>`, which browsers show
+/// in their developer tools. Stack several with different names to see where the time goes.
+///
+/// Leave it out where strangers could learn from the times.
+pub layer Timed(move name: str): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let from = std.sys.Clock.now()
+        let r = http.App.handle(mut req)
+        let us = (std.sys.Clock.now() - from) / 1_000
+        let rest = "${us % 1_000 + 1_000}"
+        put(mut r, "Server-Timing", "$name;dur=${us / 1_000}.${rest[1..]}")
+        r
+    }
+}
+
+/// Turns errors without a body, or with a plain one, into problem details (RFC 9457) with the id of
+/// the request, and takes the text out of replies of 500 and above.
+pub layer Problems: http.App needs { http.App, Visit } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let r = http.App.handle(mut req)
+        if r.status < 400 || r.status < 500 && r.content_type.contains("json") || r.content_type.contains("html") { return r }
+        let shown = ProblemReply {
+            title: http.reason(r.status),
+            status: r.status,
+            detail: if r.status < 500 && r.content_type.starts_with("text/plain") { std.text.from_utf8_lossy(r.body.as_bytes()) } else { "" },
+            instance: match Visit.id() { "" => "", id => "urn:uuid:$id" },
+        }
+        let out = http.Response.problem_json(r.status, shown)
+        out.headers = r.headers.clone()
+        out
+    }
+}
+
+@derive(std.Json)
+priv struct ProblemReply {
+    title: str,
+    status: u16,
+    @std.Json(omit_empty: true)
+    detail: str,
+    @std.Json(omit_empty: true)
+    instance: str,
+}
+
+pub struct FilesConfig {
+    /// The folder. Links out of it, and names with `..`, are refused.
+    pub folder: str,
+    /// Where it appears, such as `/assets`.
+    pub at: str = "/",
+    /// For apps that draw their pages in the browser: send this file when a page is not found.
+    pub fallback: str = "",
+    pub cache_control: str = "no-cache",
+    /// Bigger files get 413.
+    pub largest: u64 = 16_777_216,
+}
+
+/// Sends files from a folder for GET and HEAD, when the app has no route for the path. Types, ranges,
+/// ETags and conditional requests come from Blood's `http.serve_file`.
+pub layer Files(move cfg: FilesConfig): http.App needs { http.App, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let get = req.method() == .Get || req.method() == .Head
+        if !get || !is_under(cfg.at, req.path()) || req.match_status != 404 { return http.App.handle(mut req) }
+        let path = std.text.from_utf8_lossy(req.path())
+        let at = if cfg.at.ends_with("/") { cfg.at.len() } else { cfg.at.len() + 1 }
+        let rest = if path.len() > at { path[at..].clone() } else { "" }
+        let options = http.FileOptions { cache_control: .Some(cfg.cache_control.clone()), max_buffered_bytes: cfg.largest }
+        let folder = std.path.OsPath.from_str(cfg.folder)
+        let r = http.serve_file(folder, rest, req, options)
+        if r.status == 404 && cfg.fallback.len() > 0 && (req.header("Accept") ?? "").contains("text/html") {
+            r = http.serve_file(folder, cfg.fallback, req, options)
+        }
+        r
+    }
+}

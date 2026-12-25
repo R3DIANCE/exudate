@@ -1,0 +1,188 @@
+/// Finding out who sends a request, and what they may do.
+///
+/// `Basic`, `Keys` and `Tokens` each read one kind of credentials. A request without any passes on
+/// with no caller; wrong ones end at 401. `Require` then says which paths need a caller, and which
+/// roles or scopes. So several ways to sign in can be stacked, with `Require` before them in `provide`:
+///
+///     provide { App, exudate.Require(rules), exudate.Keys(keys), exudate.Tokens(tokens), .. } { .. }
+namespace exudate
+
+priv fn as_caller(move who: Caller, mut req: http.Request) -> http.Response needs { http.App, Visit } {
+    let before = Visit.swap_caller(.Some(move who))
+    let r = http.App.handle(mut req)
+    // Nobody may stay signed in for the next request.
+    let _ = Visit.swap_caller(move before)
+    r
+}
+
+priv fn unauthorized(challenge: str, detail: str) -> http.Response {
+    problem(401, detail).with_header("WWW-Authenticate", challenge).with_header("Cache-Control", "no-store")
+}
+
+/// Replies to a caller are theirs, so nothing on the way may keep them unless the app said so.
+priv fn keep_private(mut r: http.Response) {
+    if r.header("Cache-Control") is .None { put(mut r, "Cache-Control", "private, no-store") }
+}
+
+pub struct BasicUser {
+    pub name: str,
+    /// From `exudate.kit.hash_password`.
+    pub password: str,
+    pub roles: Vec<str> = [],
+}
+
+pub struct BasicConfig {
+    pub users: Vec<BasicUser>,
+    pub realm: str = "app",
+    pub paths: Paths = Paths {},
+}
+
+/// User name and password with every request (RFC 7617). Checking a password is slow on purpose, so
+/// a pair that was right is remembered, as a keyed hash that is of no use outside this process.
+///
+/// Every wrong password costs the full check. Put a [[Limit]] around this layer on open servers.
+pub layer Basic(move cfg: BasicConfig): http.App needs { http.App, Visit, std.sys.Random } fails { std.os.Errno, exudate.kit.WeakSecret } {
+    let signer: exudate.kit.Signer = process_signer()?
+    let known: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new<Map<str, u64>>(Map.new<str, u64>())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let challenge = "Basic realm=\"${cfg.realm}\", charset=\"UTF-8\""
+        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+        let .Some(header) = req.header("Authorization") else { return http.App.handle(mut req) }
+        if !header[..std.num.min(6, header.len())].clone().eq_ignore_ascii_case("basic ") { return http.App.handle(mut req) }
+        let .Some(pair) = exudate.kit.basic_credentials(header) else { return unauthorized(challenge, "The credentials cannot be read.") }
+        let tag = signer.tag(header)
+        let hit = known.with { k => k.get_cloned(tag) }
+        let found: Option<u64> = hit
+        if found is .None {
+            found = find_user(cfg.users, pair.0, pair.1)
+            if found is .Some(i) {
+                known.with { mut k =>
+                    if k.len() >= 1000 { k.clear() }
+                    k.insert(tag.clone(), i)
+                }
+            }
+        }
+        let .Some(at) = found else { return unauthorized(challenge, "User name or password is wrong.") }
+        let who = Caller { id: cfg.users[at].name.clone(), roles: cfg.users[at].roles.clone() }
+        let r = as_caller(move who, mut req)
+        keep_private(mut r)
+        r
+    }
+}
+
+priv fn process_signer() -> exudate.kit.Signer needs { std.sys.Random } fails { std.os.Errno, exudate.kit.WeakSecret } {
+    exudate.kit.Signer.new("basic", [random_text(32)?])?
+}
+
+/// Takes as long for an unknown name as for a wrong password.
+priv fn find_user(users: Vec<BasicUser>, name: str, password: str) -> Option<u64> {
+    if users.len() == 0 { return .None }
+    let at: Option<u64> = .None
+    for i in 0..users.len() { if users[i].name == name { at = .Some(i) } }
+    let ok = exudate.kit.check_password(password, users[at ?? 0].password)
+    if ok { at } else { .None }
+}
+
+pub struct KeysConfig {
+    pub header: str = "X-Api-Key",
+    pub paths: Paths = Paths {},
+}
+
+/// API keys. Only their hashes are in memory, see `exudate.kit.ApiKeys`.
+pub layer Keys(move keys: exudate.kit.ApiKeys, move cfg: KeysConfig): http.App needs { http.App, Visit, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+        let .Some(key) = req.header(cfg.header) else { return http.App.handle(mut req) }
+        let .Some(info) = keys.find(key, now_secs()) else { return unauthorized("ApiKey", "The API key is not valid.") }
+        let r = as_caller(Caller { id: info.owner.clone(), scopes: info.scopes.clone() }, mut req)
+        keep_private(mut r)
+        r
+    }
+}
+
+pub struct TokensConfig {
+    pub key: jwt.VerifyingKey,
+    /// What `iss` and `aud` have to be. Empty does not check.
+    pub issuer: str = "",
+    pub audience: str = "",
+    /// Seconds a clock may be off.
+    pub leeway: u64 = 30,
+    /// Also read the token from this cookie. Use [[Csrf]] with it.
+    pub cookie: str = "",
+    pub paths: Paths = Paths {},
+}
+
+/// The claims of a token that say what the caller may do. `scope` is one text with spaces between.
+@derive(std.Json)
+priv struct TokenRights { roles: Vec<str> = [], scope: str = "" }
+
+/// Signed tokens: JWT with HMAC-SHA-2 or Ed25519, whichever the key is for. RSA and P-256 are not
+/// there, because Blood's `jwt` package has only these.
+pub layer Tokens(move cfg: TokensConfig): http.App needs { http.App, Visit, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+        let token = req.bearer() ?? ""
+        if token.len() == 0 && cfg.cookie.len() > 0 { token = http.Cookie.get(req.header("Cookie") ?? "", cfg.cookie) ?? "" }
+        if token.len() == 0 { return http.App.handle(mut req) }
+        let .Some(who) = token_caller(cfg, token, now_secs()) else {
+            return unauthorized("Bearer error=\"invalid_token\"", "The token is not valid.")
+        }
+        let r = as_caller(move who, mut req)
+        keep_private(mut r)
+        r
+    }
+}
+
+priv fn token_caller(cfg: TokensConfig, token: str, now: u64) -> Option<Caller> {
+    let rules = jwt.Validation.new(cfg.key.algorithm(), now.to_i64())
+    rules.leeway = cfg.leeway
+    rules.require_sub = true
+    if cfg.issuer.len() > 0 { rules.issuer = .Some(cfg.issuer.clone()) }
+    if cfg.audience.len() > 0 { rules.audience = .Some(cfg.audience.clone()) }
+    let good = jwt.verify(token, cfg.key, rules) catch { _ => return .None }
+    // Claims of other shapes give no rights, but the token itself is fine.
+    let rights = std.json.decode<TokenRights>(good.payload_json) catch { _ => TokenRights {} }
+    let scopes: Vec<str> = []
+    for s in rights.scope.split(" ") { if s.len() > 0 { scopes.push(s.clone()) } }
+    .Some(Caller { id: good.claims.sub ?? "", roles: rights.roles.clone(), scopes: move scopes, claims: good.payload_json.clone() })
+}
+
+pub struct RequireConfig {
+    pub paths: Paths = Paths {},
+    /// One of these is enough. Empty asks only for a caller.
+    pub roles: Vec<str> = [],
+    /// All of these are needed. `posts.*` held by the caller covers `posts.edit`.
+    pub scopes: Vec<str> = [],
+    /// Sent with a 401 so that clients know how to sign in.
+    pub challenge: str = "Bearer",
+}
+
+/// Asks for a caller, and for roles and scopes: 401 without a caller, 403 when they lack something.
+/// Stack one per rule.
+pub layer Require(move cfg: RequireConfig): http.App needs { http.App, Visit } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if cfg.paths.cover(req.path()) {
+            let .Some(who) = Visit.caller() else { return unauthorized(cfg.challenge, "Sign in first.") }
+            if !may(who, cfg.roles, cfg.scopes) { return problem(403, "You may not do this.") }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// Whether `who` has one of `roles`, if there are any, and all `scopes`.
+pub fn may(who: Caller, roles: [str], scopes: [str]) -> bool {
+    let ok = roles.len == 0
+    for i in 0..roles.len { if who.roles.contains(roles[i]) { ok = true } }
+    for i in 0..scopes.len {
+        let held = false
+        for j in 0..who.scopes.len() { if exudate.kit.covers(who.scopes[j], scopes[i]) { held = true } }
+        if !held { ok = false }
+    }
+    ok
+}

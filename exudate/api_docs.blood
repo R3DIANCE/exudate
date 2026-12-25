@@ -1,0 +1,196 @@
+/// A description of the API, made from the services themselves.
+namespace exudate
+
+pub struct ApiDocsConfig {
+    pub title: str,
+    pub version: str = "1.0.0",
+    pub summary: str = "",
+    /// From `Notes.Http.contract()`.
+    pub contracts: Vec<http.ApiContract>,
+    pub json: str = "/openapi.json",
+    /// A page to read. It loads nothing from elsewhere.
+    pub page: str = "/docs",
+    /// The same as Markdown, for language models.
+    pub text: str = "/llms.txt",
+}
+
+/// Serves the description of the API. All three are written once, at the start.
+pub layer ApiDocs(move cfg: ApiDocsConfig): http.App needs { http.App } {
+    let doc: str = openapi(cfg)
+    let page: str = docs_page(cfg)
+    let text: str = docs_text(cfg)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() == .Get || req.method() == .Head {
+            if same(req.path(), cfg.json) { return http.Response.text(200, doc.clone()).with_content_type("application/json") }
+            if same(req.path(), cfg.page) {
+                return http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8")
+            }
+            if same(req.path(), cfg.text) { return http.Response.text(200, text.clone()).with_content_type("text/markdown; charset=utf-8") }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// An OpenAPI 3.1 document: paths, methods, parameters with their types, bodies, results and errors.
+///
+/// Bodies and results name their Blood type. Their fields are not listed, because a contract does not
+/// carry them.
+pub fn openapi(cfg: ApiDocsConfig) -> str {
+    let out = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":${quoted(cfg.title)},\"version\":${quoted(cfg.version)}"
+    if cfg.summary.len() > 0 { out.push(",\"description\":${quoted(cfg.summary)}") }
+    out.push("},\"paths\":{")
+    let paths: Vec<str> = []
+    let types: Vec<str> = []
+    for c in cfg.contracts { for e in c.endpoints { if !paths.contains(e.path) { paths.push(e.path.clone()) } } }
+    for i in 0..paths.len() {
+        if i > 0 { out.push(",") }
+        out.push("${quoted(plain_path(paths[i]))}:{")
+        let first = true
+        for c in cfg.contracts {
+            for e in c.endpoints {
+                if e.path != paths[i] { continue }
+                if !first { out.push(",") }
+                first = false
+                push_operation(mut out, mut types, c.name, e)
+            }
+        }
+        out.push("}")
+    }
+    out.push("},\"components\":{\"schemas\":{")
+    types.sort()
+    for i in 0..types.len() {
+        if i > 0 { out.push(",") }
+        out.push("${quoted(types[i])}:{\"title\":${quoted(types[i])}}")
+    }
+    out.push("}}}")
+    out
+}
+
+priv fn push_operation(mut out: str, mut types: Vec<str>, tag: str, e: http.EndpointContract) {
+    out.push("\"${std.text.ascii_lower_str(http.method_name(e.method))}\":{\"operationId\":${quoted("$tag.${e.operation}")},\"tags\":[${quoted(tag)}]")
+    if e.summary.len() > 0 { out.push(",\"summary\":${quoted(e.summary)}") }
+    let listed = false
+    let body: Option<http.ParamContract> = .None
+    for p in e.params {
+        let place = match p.location { .Path => "path", .Query => "query", .Header => "header", .Cookie => "cookie", _ => "" }
+        if place.len() == 0 {
+            body = .Some(p.clone())
+            continue
+        }
+        out.push(if listed { "," } else { ",\"parameters\":[" })
+        listed = true
+        let schema = schema_of(p.type_name, mut types)
+        out.push("{\"name\":${quoted(p.wire_name)},\"in\":\"$place\",\"required\":${p.required || place == "path"},\"schema\":$schema}")
+    }
+    if listed { out.push("]") }
+    if body is .Some(p) {
+        let kind = match p.location {
+            .Form => "application/x-www-form-urlencoded",
+            .RawBody => "application/octet-stream",
+            _ => "application/json",
+        }
+        let schema = schema_of(p.type_name, mut types)
+        out.push(",\"requestBody\":{\"required\":${p.required},\"content\":{\"$kind\":{\"schema\":$schema}}}")
+    }
+    out.push(",\"responses\":{\"${e.status}\":{\"description\":${quoted(http.reason(e.status))}")
+    if e.response_type.len() > 0 && e.response_type != "()" {
+        let schema = schema_of(e.response_type, mut types)
+        out.push(",\"content\":{\"application/json\":{\"schema\":$schema}}")
+    }
+    out.push("}")
+    if e.errors.len() > 0 {
+        out.push(",\"default\":{\"description\":${quoted("Fails with ${std.text.join(e.errors, ", ")}")},\"content\":{\"application/problem+json\":{}}}")
+    }
+    out.push("}}")
+}
+
+/// The JSON schema of a Blood type, by its name. Notes types of the app in `types`.
+priv fn schema_of(name: str, mut types: Vec<str>) -> str {
+    if inner(name, "Option<") is .Some(t) {
+        let one = schema_of(t, mut types)
+        return "{\"anyOf\":[$one,{\"type\":\"null\"}]}"
+    }
+    if inner(name, "Vec<") is .Some(t) {
+        let one = schema_of(t, mut types)
+        return "{\"type\":\"array\",\"items\":$one}"
+    }
+    match name {
+        "str" => "{\"type\":\"string\"}",
+        "bool" => "{\"type\":\"boolean\"}",
+        "f32" | "f64" => "{\"type\":\"number\"}",
+        "u8" | "u16" | "u32" | "u64" => "{\"type\":\"integer\",\"minimum\":0}",
+        "i8" | "i16" | "i32" | "i64" => "{\"type\":\"integer\"}",
+        "std.Uuid" => "{\"type\":\"string\",\"format\":\"uuid\"}",
+        _ => {
+            let short = after_dot(name)
+            if !types.contains(short) { types.push(short.clone()) }
+            "{\"$$ref\":${quoted("#/components/schemas/$short")}}"
+        }
+    }
+}
+
+priv fn after_dot(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn inner(name: str, wrap: str) -> Option<str> {
+    if name.starts_with(wrap) && name.ends_with(">") { .Some(name[wrap.len()..name.len() - 1].clone()) } else { .None }
+}
+
+/// OpenAPI has no wildcards: `{rest...}` becomes `{rest}`.
+priv fn plain_path(path: str) -> str { path.replace("...}", "}") }
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+priv fn docs_page(cfg: ApiDocsConfig) -> str {
+    let b = html.Buffer.new()
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
+    b.element("title", [], cfg.title)
+    b.close("head")
+    b.open("body", [])
+    b.element("h1", [], "${cfg.title} ${cfg.version}")
+    if cfg.summary.len() > 0 { b.element("p", [], cfg.summary) }
+    b.open("p", [])
+    b.element("a", [("href", cfg.json.clone())], "OpenAPI document")
+    b.close("p")
+    for c in cfg.contracts {
+        b.element("h2", [], c.name)
+        if c.summary.len() > 0 { b.element("p", [], c.summary) }
+        for e in c.endpoints {
+            b.open("h3", [])
+            b.element("code", [], "${http.method_name(e.method)} ${e.path}")
+            b.close("h3")
+            if e.summary.len() > 0 { b.element("p", [], e.summary) }
+            b.open("ul", [])
+            for p in e.params { b.element("li", [], "${p.wire_name}: ${p.type_name}${if p.required { "" } else { ", optional" }}") }
+            b.element("li", [], "${e.status} ${e.response_type}")
+            for x in e.errors { b.element("li", [], "fails with $x") }
+            b.close("ul")
+        }
+    }
+    b.close("body")
+    b.close("html")
+    b.to_str()
+}
+
+priv fn docs_text(cfg: ApiDocsConfig) -> str {
+    let out = "# ${cfg.title}\n"
+    if cfg.summary.len() > 0 { out.push("\n> ${cfg.summary}\n") }
+    for c in cfg.contracts {
+        out.push("\n## ${c.name}\n\n")
+        for e in c.endpoints {
+            let takes = [ "${p.wire_name}: ${p.type_name}" for p in e.params ]
+            out.push("- `${http.method_name(e.method)} ${e.path}`")
+            if e.summary.len() > 0 { out.push(" ${e.summary}") }
+            if takes.len() > 0 { out.push(" Takes ${std.text.join(takes, ", ")}.") }
+            out.push(" Answers ${e.status} ${e.response_type}.\n")
+        }
+    }
+    out
+}

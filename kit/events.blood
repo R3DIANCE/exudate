@@ -52,6 +52,8 @@ pub struct Topics {
     priv nobody: Vec<u64> = [],
 }
 
+pub fn Topics.new() -> Topics { Topics {} }
+
 /// Adds `member`, such as the number of a connection. `false` when it was in already.
 pub fn Topics.join(mut t: Topics, topic: str, member: u64) -> bool {
     if holds(t.members(topic), member) { return false }

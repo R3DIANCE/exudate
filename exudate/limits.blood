@@ -1,0 +1,77 @@
+/// Limits on how often somebody may call.
+namespace exudate
+
+/// Whose requests are counted together.
+pub enum LimitBy {
+    /// All of them.
+    Everyone,
+    Address(ClientAddress),
+    /// The [[Caller]]. Requests without one share a count.
+    Caller,
+    /// A request header.
+    Header(str),
+}
+
+pub struct LimitConfig {
+    pub rate: ratelimit.Rate,
+    /// How many requests may come at once.
+    pub burst: u64,
+    pub by: LimitBy = .Everyone,
+    /// How many clients are counted one by one. Those beyond share one count, so that made-up
+    /// addresses can neither fill the memory nor get around the limit.
+    pub max_clients: u64 = 100_000,
+    pub paths: Paths = Paths {},
+}
+
+/// Answers 429 with `Retry-After` above a rate, such as 60 per minute with a burst of 10. A client
+/// gets its requests back evenly (GCRA): there is no moment at which twice the rate fits through.
+///
+/// To count by [[Caller]], place it before the sign-in layers in `provide`.
+pub layer Limit(move cfg: LimitConfig): http.App needs { http.App, Visit, std.sys.Clock } fails { ratelimit.Error } {
+    let counts: std.sync.Mutex<ratelimit.KeyedLimiter<str>> = limiter(cfg)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if cfg.paths.cover(req.path()) {
+            let key = limit_key(cfg.by, req)
+            let now = std.sys.Clock.now()
+            let wait: Option<u64> = counts.with { mut c => count_one(mut c, key, now) }
+            if wait is .Some(ns) {
+                let r = problem(429, "Too many requests.")
+                put(mut r, "Retry-After", "${std.num.max(ns / 1_000_000_000 + (if ns % 1_000_000_000 > 0 { 1u64 } else { 0u64 }), 1u64)}")
+                return r
+            }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+priv fn limiter(cfg: LimitConfig) -> std.sync.Mutex<ratelimit.KeyedLimiter<str>> fails { ratelimit.Error } {
+    let l = ratelimit.KeyedLimiter.new<str>(ratelimit.KeyedConfig { rate: cfg.rate, burst: cfg.burst, max_keys: cfg.max_clients + 1 })?
+    std.sync.Mutex.new<ratelimit.KeyedLimiter<str>>(move l)
+}
+
+priv fn limit_key(by: LimitBy, req: http.Request) -> str needs { Visit } {
+    match by {
+        .Everyone => "",
+        .Address(from) => match from.of(req) { .Some(a) => "a$a", .None => "" },
+        .Caller => match Visit.caller() { .Some(c) => "c${c.id}", .None => "" },
+        .Header(name) => match req.header(name) { .Some(v) => "h$v", .None => "" },
+    }
+}
+
+/// `None` when the request may pass, or how long to wait.
+priv fn count_one(mut c: ratelimit.KeyedLimiter<str>, key: str, now: u64) -> Option<u64> {
+    let d = (try c.check(key, now)).ok()
+    if d is .None {
+        let _ = c.retain_recent(now)
+        d = (try c.check(key, now)).ok()
+    }
+    if d is .None { d = (try c.check("", now)).ok() }
+    match d ?? ratelimit.Decision.ExceedsBurst {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => .Some(retry_after_ns),
+        .ExceedsBurst => .Some(1_000_000_000),
+    }
+}

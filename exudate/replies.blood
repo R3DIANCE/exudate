@@ -1,0 +1,310 @@
+/// Smaller and fewer replies: compression, ETags, a cache, and answers that are given only once.
+namespace exudate
+
+pub struct CompressConfig {
+    /// Shorter replies are sent as they are.
+    pub at_least: u64 = 1_024,
+    /// Leave out pages that show a secret next to text the visitor chose: how well both compress
+    /// together can give the secret away (BREACH).
+    pub paths: Paths = Paths {},
+}
+
+/// Compresses text with zstd, or with gzip for clients that do not know zstd.
+pub layer Compress(cfg: CompressConfig): http.App needs { http.App } {
+    let scratch: std.sync.Mutex<std.compress.deflate.CompressScratch> = std.sync.Mutex.new<std.compress.deflate.CompressScratch>(std.compress.deflate.CompressScratch.new())
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let accept = req.header("Accept-Encoding") ?? ""
+        let covered = cfg.paths.cover(req.path())
+        let r = http.App.handle(mut req)
+        if !covered || r.body.len() < cfg.at_least || !squeezable(r) { return r }
+        put(mut r, "Vary", "Accept-Encoding")
+        if accept.len() == 0 { return r }
+        let .Some(way) = exudate.kit.preferred(accept, ["zstd", "gzip", "identity"]) else { return r }
+        if way == 2 { return r }
+        let small: Vec<u8> = []
+        if way == 0 {
+            small = std.compress.zstd.compress(r.body.as_bytes())
+        } else {
+            small = scratch.with { mut s => gzip_with(r.body.as_bytes(), mut s) }
+        }
+        if small.len() >= r.body.len() { return r }
+        r.body = .Bytes(move small)
+        put(mut r, "Content-Encoding", if way == 0 { "zstd" } else { "gzip" })
+        r
+    }
+}
+
+priv fn gzip_with(body: [u8], mut scratch: std.compress.deflate.CompressScratch) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_with_scratch_into(body, 4, mut scratch, mut out)
+    out
+}
+
+/// Text that is not compressed yet, and whole.
+priv fn squeezable(r: http.Response) -> bool {
+    match r.body { .Text(_) | .Bytes(_) => {}, _ => return false }
+    if r.status == 206 || r.header("Content-Encoding") is .Some(_) { return false }
+    if r.header("Cache-Control") is .Some(c) && c.contains("no-transform") { return false }
+    let t = std.text.ascii_lower_str(r.content_type)
+    t.starts_with("text/") && !t.starts_with("text/event-stream") || t.contains("json") || t.contains("xml") || t.contains("javascript") || t.starts_with("application/wasm")
+}
+
+/// Gives replies to GET an ETag, and answers 304 without the body when the client already has it.
+///
+/// The handler still runs. It saves the transfer, not the work.
+pub layer Etags: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let get = req.method() == .Get
+        let have = req.header("If-None-Match") ?? ""
+        let r = http.App.handle(mut req)
+        if !get || r.status != 200 { return r }
+        if r.header("Cache-Control") is .Some(c) && c.contains("no-store") { return r }
+        let tag = r.header("ETag") ?? ""
+        if tag.len() == 0 {
+            match r.body { .Text(_) | .Bytes(_) => {}, _ => return r }
+            tag = exudate.kit.etag(r.body.as_bytes())
+            put(mut r, "ETag", tag)
+        }
+        if have.len() > 0 && exudate.kit.etag_matches(have, tag) {
+            r.status = 304
+            r.body = .Empty
+        }
+        r
+    }
+}
+
+/// The replies [[Cached]] keeps. The app can drop some of them when the data behind them changes.
+pub service ReplyCache {
+    fn get(target: str, variant: str, now_ns: u64) -> Option<http.Response>
+    fn put(target: str, variant: str, move reply: http.Response, ttl_ns: u64, now_ns: u64)
+    /// Drops what is kept for a path with its query, such as `/posts?page=2`.
+    fn forget(target: str)
+    fn forget_all()
+}
+
+pub layer ReplyCache.Memory(bytes: u64): ReplyCache fails { cache.Error } {
+    let kept: std.sync.Mutex<cache.Cache<str, KeptReplies>> = reply_cache(bytes)?
+    fn get(target: str, variant: str, now_ns: u64) -> Option<http.Response> {
+        kept.with { mut c =>
+            match c.with_get_mut_at(target, now_ns, { mut k => k.find(variant, now_ns) }) { .Some(r) => r, .None => .None }
+        }
+    }
+    fn put(target: str, variant: str, move reply: http.Response, ttl_ns: u64, now_ns: u64) {
+        kept.with { mut c =>
+            let all = c.remove(target) ?? KeptReplies {}
+            all.replies.retain({ k => k.variant != variant && k.until > now_ns })
+            if all.replies.len() >= 8 { let _ = all.replies.try_remove(0) }
+            all.replies.push(KeptReply { variant: variant.clone(), until: now_ns + ttl_ns, reply: move reply })
+            let weight = target.len() + all.weight()
+            let _ = c.put_weighted_at(target.clone(), move all, weight, now_ns)
+        }
+    }
+    fn forget(target: str) { kept.with { mut c => { let _ = c.remove(target) } } }
+    fn forget_all() { kept.with { mut c => c.clear() } }
+}
+
+priv struct KeptReply { variant: str, until: u64, reply: http.Response }
+priv struct KeptReplies { replies: Vec<KeptReply> = [] }
+
+priv fn KeptReplies.find(k: KeptReplies, variant: str, now_ns: u64) -> Option<http.Response> {
+    for i in 0..k.replies.len() {
+        if k.replies[i].until > now_ns && k.replies[i].variant == variant { return .Some(k.replies[i].reply.clone()) }
+    }
+    .None
+}
+
+priv fn KeptReplies.weight(k: KeptReplies) -> u64 {
+    let n: u64 = 0
+    for i in 0..k.replies.len() { n += 128 + k.replies[i].variant.len() + k.replies[i].reply.headers.len() + k.replies[i].reply.body.len() }
+    n
+}
+
+priv fn reply_cache(bytes: u64) -> std.sync.Mutex<cache.Cache<str, KeptReplies>> fails { cache.Error } {
+    let c = cache.Cache.new<str, KeptReplies>(cache.Config { max_weight: bytes, policy: .TinyLfu })?
+    std.sync.Mutex.new<cache.Cache<str, KeptReplies>>(move c)
+}
+
+pub struct CachedConfig {
+    /// Seconds a reply is kept.
+    pub ttl: u64 = 60,
+    /// Request headers the replies differ by, such as `Accept-Language`.
+    pub by: Vec<str> = [],
+    pub paths: Paths = Paths {},
+}
+
+/// Answers GET from memory. Only for replies that are the same for everyone: a request with a cookie
+/// or credentials goes through, and a reply with `Set-Cookie`, or `Cache-Control` of `private`,
+/// `no-store` or `no-cache`, is not kept.
+///
+/// `X-Cache` says whether it was a `HIT` or a `MISS`.
+pub layer Cached(move cfg: CachedConfig): http.App needs { http.App, ReplyCache, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let plain = req.method() == .Get && cfg.paths.cover(req.path())
+            && req.header("Cookie") is .None && req.header("Authorization") is .None && req.header("Range") is .None
+        if !plain { return http.App.handle(mut req) }
+        let target = std.text.from_utf8_lossy(req.path())
+        if req.query().len > 0 { target = "$target?${std.text.from_utf8_lossy(req.query())}" }
+        let variant = ""
+        // The length in front keeps values from running into each other.
+        for i in 0..cfg.by.len() {
+            let v = req.header(cfg.by[i]) ?? ""
+            variant.push("${v.len()}:$v")
+        }
+        let now = std.sys.Clock.now()
+        if ReplyCache.get(target, variant, now) is .Some(kept) {
+            let hit = kept
+            put(mut hit, "X-Cache", "HIT")
+            return hit
+        }
+        let r = http.App.handle(mut req)
+        if shareable(r) { ReplyCache.put(target, variant, r.clone(), cfg.ttl * 1_000_000_000, now) }
+        put(mut r, "X-Cache", "MISS")
+        r
+    }
+}
+
+priv fn shareable(r: http.Response) -> bool {
+    if r.status != 200 || r.header("Set-Cookie") is .Some(_) { return false }
+    if r.header("Vary") is .Some(v) && v.contains("*") { return false }
+    match r.body { .Text(_) | .Bytes(_) => {}, _ => return false }
+    let c = r.header("Cache-Control") ?? ""
+    !(c.contains("private") || c.contains("no-store") || c.contains("no-cache"))
+}
+
+/// A reply in a form that can be stored.
+@derive(std.Json, Eq, Show)
+pub struct SavedReply {
+    pub status: u16,
+    pub content_type: str,
+    pub headers: str,
+    /// Base64.
+    pub body: str,
+}
+
+pub fn SavedReply.of(r: http.Response) -> SavedReply {
+    SavedReply {
+        status: r.status,
+        content_type: r.content_type.clone(),
+        headers: without_cookies(r.headers),
+        body: std.enc.base64_str(r.body.as_bytes(), .Standard),
+    }
+}
+
+pub fn SavedReply.reply(s: SavedReply) -> http.Response {
+    let bytes = std.enc.base64_decode_vec(s.body, .Standard) catch { _ => return problem(500, "") }
+    http.Response { status: s.status, content_type: s.content_type.clone(), headers: s.headers.clone(), body: .Bytes(move bytes) }
+}
+
+priv fn without_cookies(headers: str) -> str {
+    let out = ""
+    for line in headers.split("\r\n") {
+        if line.len() > 0 && !std.text.ascii_lower_str(line).starts_with("set-cookie:") { out.push("$line\r\n") }
+    }
+    out
+}
+
+/// What a store knows about an idempotency key.
+pub enum OnceState {
+    /// Nothing: the request may run, and the key is now taken.
+    New,
+    /// The first request with the key is still running.
+    Running,
+    /// The key was used for another request.
+    Other,
+    Done(SavedReply),
+}
+
+/// Where [[Once]] remembers keys.
+pub service OnceStore {
+    fn begin(key: str, print: str, expires: u64, now: u64) -> OnceState fails { StoreFailed }
+    fn finish(key: str, move reply: SavedReply) fails { StoreFailed }
+    /// Frees the key, so that the request can be tried again.
+    fn abandon(key: str) fails { StoreFailed }
+}
+
+priv struct OnceEntry { print: str, expires: u64, reply: Option<SavedReply> = .None }
+
+/// Keys in memory, at most `room`. When it is full and nothing has expired, new keys are refused
+/// rather than old ones forgotten: forgetting one could run a payment twice.
+pub layer OnceStore.Memory(room: u64): OnceStore {
+    let known: std.sync.Mutex<Map<str, OnceEntry>> = std.sync.Mutex.new<Map<str, OnceEntry>>(Map.new<str, OnceEntry>())
+    fn begin(key: str, print: str, expires: u64, now: u64) -> OnceState fails { StoreFailed } {
+        let state: Option<OnceState> = known.with { mut m => once_begin(mut m, room, key, print, expires, now) }
+        state ?? fail StoreFailed { reason: "too many keys" }
+    }
+    fn finish(key: str, move reply: SavedReply) fails { StoreFailed } {
+        known.with { mut m => { if m.remove(key) is .Some(e) { m.insert(key.clone(), OnceEntry { print: e.print.clone(), expires: e.expires, reply: .Some(move reply) }) } } }
+    }
+    fn abandon(key: str) fails { StoreFailed } { known.with { mut m => { let _ = m.remove(key) } } }
+}
+
+priv fn once_begin(mut m: Map<str, OnceEntry>, room: u64, key: str, print: str, expires: u64, now: u64) -> Option<OnceState> {
+    if m.get_cloned(key) is .Some(e) && e.expires > now {
+        if e.print != print { return .Some(.Other) }
+        return .Some(match e.reply { .Some(r) => OnceState.Done(r.clone()), .None => OnceState.Running })
+    }
+    if m.len() >= room { m.retain({ _, e => e.expires > now }) }
+    if m.len() >= room { return .None }
+    m.insert(key.clone(), OnceEntry { print: print.clone(), expires })
+    .Some(.New)
+}
+
+pub struct OnceConfig {
+    /// Seconds a key is remembered.
+    pub ttl: u64 = 86_400,
+    /// Answer 400 when the header is missing.
+    pub required: bool = false,
+    pub paths: Paths = Paths {},
+}
+
+/// Runs a POST or PATCH with an `Idempotency-Key` header once. Sending it again gives the first reply
+/// with `Idempotent-Replayed: true`; the same key with another body gives 422, and 409 while the
+/// first is running. A reply of 500 and above is not kept, so the client can try again.
+///
+/// Keys belong to the caller. Place it before the sign-in layers in `provide`.
+pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, OnceStore, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let applies = (req.method() == .Post || req.method() == .Patch) && cfg.paths.cover(req.path())
+        if !applies { return http.App.handle(mut req) }
+        let given = req.header("Idempotency-Key") ?? ""
+        if given.len() == 0 {
+            if cfg.required { return problem(400, "Send an Idempotency-Key header.") }
+            return http.App.handle(mut req)
+        }
+        if given.len() > 255 { return problem(400, "The Idempotency-Key is too long.") }
+        let who = match Visit.caller() { .Some(c) => c.id.clone(), .None => "" }
+        let key = std.enc.hex_32(std.crypto.sha256("${who.len()}:$who$given"))
+        let print = fingerprint(req)
+        let now = now_secs()
+        let state = OnceStore.begin(key, print, now + cfg.ttl, now) catch { _ => return problem(503, "Try again later.") }
+        match state {
+            .Done(saved) => return saved.reply().with_added_header("Idempotent-Replayed", "true"),
+            .Running => return problem(409, "The first request with this Idempotency-Key is still running."),
+            .Other => return problem(422, "This Idempotency-Key was used for another request."),
+            .New => {}
+        }
+        let r = http.App.handle(mut req)
+        if r.status >= 500 {
+            OnceStore.abandon(key) catch { _ => {} }
+        } else {
+            OnceStore.finish(key, SavedReply.of(r)) catch { _ => return problem(503, "The reply could not be stored.") }
+        }
+        r
+    }
+}
+
+priv fn fingerprint(req: http.Request) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(http.method_name(req.method()))
+    h.update(" ")
+    h.update(req.path())
+    h.update("?")
+    h.update(req.query())
+    h.update("\n")
+    h.update(req.body_bytes())
+    std.enc.hex_32(h.finish())
+}

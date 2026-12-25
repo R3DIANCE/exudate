@@ -1,0 +1,253 @@
+/// Sessions: a few values kept per browser, behind a cookie.
+namespace exudate
+
+/// The session of the current request. Nothing is stored, and no cookie sent, until something is set.
+pub service Session {
+    fn get(key: str) -> Option<str>
+    fn set(key: str, value: str)
+    /// Removes a value and returns it. Together with `set` this makes a message for the next page.
+    fn take(key: str) -> Option<str>
+    /// Gives the session a new id and keeps its values. Call it when somebody signs in, so that an id
+    /// known from before is worth nothing.
+    fn renew()
+    /// Ends the session.
+    fn destroy()
+    /// For the layers that load and store it.
+    fn swap(move state: SessionState) -> SessionState
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionValue { pub key: str, pub value: str }
+
+pub struct SessionState {
+    pub values: Vec<SessionValue> = [],
+    pub started: u64 = 0,
+    pub changed: bool = false,
+    pub renew: bool = false,
+    pub destroyed: bool = false,
+}
+
+pub layer Session.Live: Session {
+    let now: std.sync.Mutex<SessionState> = std.sync.Mutex.new<SessionState>(SessionState {})
+    fn get(key: str) -> Option<str> {
+        now.with { s =>
+            let found: Option<str> = .None
+            for i in 0..s.values.len() { if s.values[i].key == key { found = .Some(s.values[i].value.clone()) } }
+            found
+        }
+    }
+    fn set(key: str, value: str) {
+        now.with { mut s =>
+            let at: Option<u64> = .None
+            for i in 0..s.values.len() { if s.values[i].key == key { at = .Some(i) } }
+            match at {
+                .Some(i) => { s.values[i] = SessionValue { key: key.clone(), value: value.clone() } }
+                .None => s.values.push(SessionValue { key: key.clone(), value: value.clone() }),
+            }
+            s.changed = true
+            s.destroyed = false
+        }
+    }
+    fn take(key: str) -> Option<str> {
+        now.with { mut s =>
+            let at: Option<u64> = .None
+            for i in 0..s.values.len() { if s.values[i].key == key { at = .Some(i) } }
+            match at {
+                .Some(i) => {
+                    s.changed = true
+                    let gone = s.values[i].value.clone()
+                    s.values.retain({ v => v.key != key })
+                    .Some(gone)
+                }
+                .None => .None,
+            }
+        }
+    }
+    fn renew() {
+        now.with { mut s =>
+            s.renew = true
+            s.changed = true
+        }
+    }
+    fn destroy() {
+        now.with { mut s =>
+            s.values = []
+            s.destroyed = true
+        }
+    }
+    fn swap(move state: SessionState) -> SessionState { now.with { mut s => std.mem.replace(mut s, move state) } }
+}
+
+/// What a store keeps for one session. Times are in seconds since 1970.
+@derive(std.Json, Eq, Show)
+pub struct SessionRecord {
+    pub values: Vec<SessionValue>,
+    pub started: u64,
+    pub saved: u64,
+}
+
+/// The store did not answer.
+@derive(Eq, Show)
+pub struct StoreFailed { pub reason: str }
+
+/// Where sessions are kept. Keys are hashes of the ids, so what is in the store cannot be used to
+/// take over a session.
+pub service SessionStore {
+    fn load(key: str, now: u64) -> Option<SessionRecord> fails { StoreFailed }
+    fn save(key: str, move record: SessionRecord, expires: u64, now: u64) fails { StoreFailed }
+    fn drop(key: str) fails { StoreFailed }
+}
+
+/// Sessions in memory, at most `room` of them: beyond that the one unused for longest is dropped.
+/// They are gone when the process ends, and other processes do not see them.
+pub layer SessionStore.Memory(room: u64): SessionStore fails { cache.Error } {
+    let kept: std.sync.Mutex<cache.Cache<str, SessionRecord>> = session_cache(room)?
+    fn load(key: str, now: u64) -> Option<SessionRecord> fails { StoreFailed } {
+        kept.with { mut c => c.get_at(key, now * 1_000_000_000) }
+    }
+    fn save(key: str, move record: SessionRecord, expires: u64, now: u64) fails { StoreFailed } {
+        let left = if expires > now { expires - now } else { 0 }
+        kept.with { mut c =>
+            let _ = if left == 0 { c.remove(key) } else { c.put_with_ttl(key.clone(), move record, left * 1_000_000_000, now * 1_000_000_000) }
+        }
+    }
+    fn drop(key: str) fails { StoreFailed } { kept.with { mut c => { let _ = c.remove(key) } } }
+}
+
+priv fn session_cache(room: u64) -> std.sync.Mutex<cache.Cache<str, SessionRecord>> fails { cache.Error } {
+    std.sync.Mutex.new<cache.Cache<str, SessionRecord>>(cache.Cache.new<str, SessionRecord>(cache.Config { max_entries: room })?)
+}
+
+pub struct SessionsConfig {
+    /// Names starting with `__Host-` are only accepted by browsers over HTTPS and for this host.
+    pub cookie: str = "__Host-session",
+    /// Seconds without a request after which a session ends.
+    pub idle: u64 = 1_800,
+    /// Seconds after which it ends in any case.
+    pub longest: u64 = 604_800,
+    /// Turn off only for development without HTTPS, together with another cookie name.
+    pub secure: bool = true,
+    pub same_site: http.SameSite = .Lax,
+    pub paths: Paths = Paths {},
+}
+
+priv fn SessionsConfig.cookie_line(c: SessionsConfig, value: str, age: u64) -> Option<str> {
+    http.Cookie.format(c.cookie, value, http.CookieOptions { secure: c.secure, same_site: c.same_site, max_age: .Some(age) })
+}
+
+priv fn SessionsConfig.expires(c: SessionsConfig, started: u64, now: u64) -> u64 { std.num.min(now + c.idle, started + c.longest) }
+
+/// Keeps [[Session]] in a [[SessionStore]], under 32 random bytes that only the cookie holds.
+pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session, SessionStore, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+        let now = now_secs()
+        let id = http.Cookie.get(req.header("Cookie") ?? "", cfg.cookie) ?? ""
+        let key = if id.len() == 43 { session_key(id) } else { "" }
+        let state = SessionState { started: now }
+        let saved: u64 = 0
+        let known = false
+        if key.len() > 0 {
+            let loaded = SessionStore.load(key, now) catch { _ => return problem(503, "Sessions are not available.") }
+            if loaded is .Some(record) {
+                if now < cfg.expires(record.started, record.saved) {
+                    state = SessionState { values: record.values.clone(), started: record.started }
+                    saved = record.saved
+                    known = true
+                }
+            }
+        }
+        let _ = Session.swap(move state)
+        let r = http.App.handle(mut req)
+        let after = Session.swap(SessionState {})
+        let line = keep(cfg, move after, id, key, saved, known, now) catch { _ => return problem(503, "The session could not be stored.") }
+        if line is .Some(cookie) {
+            put(mut r, "Set-Cookie", cookie)
+            if r.header("Cache-Control") is .None { put(mut r, "Cache-Control", "private, no-store") }
+        }
+        r
+    }
+}
+
+priv fn session_key(id: str) -> str { std.enc.hex_32(std.crypto.sha256(id)) }
+
+/// Stores what changed. Returns the cookie to send, if any.
+priv fn keep(cfg: SessionsConfig, move s: SessionState, id: str, key: str, saved: u64, known: bool, now: u64) -> Option<str>
+    needs { SessionStore, std.sys.Random } fails { StoreFailed } {
+    if s.destroyed {
+        if known { SessionStore.drop(key)? }
+        return if id.len() > 0 { cfg.cookie_line("", 0) } else { .None }
+    }
+    // Without a change, only now and then: a tenth of the idle time is lost at most.
+    if !s.changed && (!known || now < saved + cfg.idle / 10) { return .None }
+    let new_id = id.clone()
+    let new_key = key.clone()
+    if !known || s.renew {
+        if known { SessionStore.drop(key)? }
+        new_id = random_text(32) catch { _ => fail StoreFailed { reason: "no random bytes" } }
+        new_key = session_key(new_id)
+    }
+    let expires = cfg.expires(s.started, now)
+    SessionStore.save(new_key, SessionRecord { values: s.values.clone(), started: s.started, saved: now }, expires, now)?
+    cfg.cookie_line(new_id, expires - now)
+}
+
+/// Keeps the whole [[Session]] in the cookie, encrypted with AES-256-GCM: no store, and any server
+/// with the secret can read it.
+///
+/// The price is that `destroy` only removes the cookie. A copy of it stays good until it expires.
+/// Values may take about 2700 bytes, because browsers drop bigger cookies.
+///
+/// `secrets` are at least 32 bytes each. The first one encrypts, the others still open older cookies.
+pub layer CookieSessions(move cfg: SessionsConfig, move secrets: Vec<str>): http.App needs { http.App, Session, std.sys.Clock, std.sys.Random } fails { exudate.kit.WeakSecret } {
+    let sealer: exudate.kit.Sealer = exudate.kit.Sealer.new("session", secrets)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+        let now = now_secs()
+        let old = http.Cookie.get(req.header("Cookie") ?? "", cfg.cookie) ?? ""
+        let state = SessionState { started: now }
+        let saved: u64 = 0
+        let known = false
+        if open_record(sealer, old) is .Some(record) && now < cfg.expires(record.started, record.saved) {
+            state = SessionState { values: record.values.clone(), started: record.started }
+            saved = record.saved
+            known = true
+        }
+        let _ = Session.swap(move state)
+        let r = http.App.handle(mut req)
+        let after = Session.swap(SessionState {})
+        let line: Option<str> = .None
+        if after.destroyed {
+            if old.len() > 0 { line = cfg.cookie_line("", 0) }
+        } else if after.changed || known && now >= saved + cfg.idle / 10 {
+            let nonce = random_nonce() catch { _ => return problem(500, "") }
+            let record = SessionRecord { values: after.values.clone(), started: after.started, saved: now }
+            let value = sealer.seal(std.json.encode(record), nonce)
+            if value.len() > 3_800 { return problem(500, "The session does not fit into a cookie.") }
+            line = cfg.cookie_line(value, cfg.expires(after.started, now) - now)
+        }
+        if line is .Some(cookie) {
+            put(mut r, "Set-Cookie", cookie)
+            if r.header("Cache-Control") is .None { put(mut r, "Cache-Control", "private, no-store") }
+        }
+        r
+    }
+}
+
+priv fn open_record(sealer: exudate.kit.Sealer, cookie: str) -> Option<SessionRecord> {
+    if cookie.len() == 0 { return .None }
+    let .Some(plain) = sealer.open(cookie) else { return .None }
+    try { .Some(std.json.decode_bytes<SessionRecord>(plain)?) } catch { _ => .None }
+}
+
+priv fn random_nonce() -> [u8; 12] needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(12)?
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { n[i] = b[i] }
+    n
+}

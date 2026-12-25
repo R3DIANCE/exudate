@@ -1,0 +1,230 @@
+/// Layers most stacks want: ids, security headers, CORS, CSRF, hosts, addresses and languages.
+///
+/// Each one is a layer over `http.App`. In `provide`, the first layer is the app and every later one
+/// goes around those before it:
+///
+///     provide { NotesLive, Notes.Http.App, exudate.Cors(cors), exudate.Requests() } { .. }
+namespace exudate
+
+pub struct RequestsConfig {
+    /// Take the id from this header when a proxy of yours sets it, such as `X-Request-Id`.
+    pub trust: str = "",
+    /// Send the headers of [[SecurityHeaders]].
+    pub headers: SecurityHeaders = SecurityHeaders {},
+}
+
+/// Headers that tell browsers what not to do with a reply. An empty value leaves one out.
+pub struct SecurityHeaders {
+    /// `{nonce}` becomes [[Visit.nonce]], new for every request.
+    pub content_security_policy: str = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    /// Browsers remember it for this long. Send it only when everything runs over HTTPS.
+    pub strict_transport_security: str = "",
+    pub referrer_policy: str = "no-referrer",
+    pub frame_options: str = "DENY",
+    pub opener_policy: str = "same-origin",
+    pub resource_policy: str = "same-origin",
+    pub permissions_policy: str = "",
+}
+
+/// A policy for pages of your own that load scripts, styles and images from this server only.
+pub const PAGE_POLICY: str = "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+
+priv fn has_nonce(block: str) -> bool { block.contains("{nonce}") }
+
+priv fn header_block(cfg: RequestsConfig) -> str {
+    let h = cfg.headers.clone()
+    let r = http.HeaderBuf.new()
+    let _ = r.push("X-Content-Type-Options", "nosniff")
+    for one in [
+        ("Content-Security-Policy", h.content_security_policy.clone()), ("Strict-Transport-Security", h.strict_transport_security.clone()),
+        ("Referrer-Policy", h.referrer_policy.clone()), ("X-Frame-Options", h.frame_options.clone()),
+        ("Cross-Origin-Opener-Policy", h.opener_policy.clone()), ("Cross-Origin-Resource-Policy", h.resource_policy.clone()),
+        ("Permissions-Policy", h.permissions_policy.clone()),
+    ] {
+        if one.1.len() > 0 { let _ = r.push(one.0, one.1) }
+    }
+    r.as_str().to_owned()
+}
+
+/// Gives every request an id and a clean [[Visit]], and every reply security headers. Put it last, so
+/// that it goes around everything else.
+///
+/// Ids are UUIDv7: they sort by time. They are not secrets.
+pub layer Requests(move cfg: RequestsConfig): http.App needs { http.App, Visit, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let salt: u64 = random_u64()?
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    // Put together once, so a reply gets its headers in one piece.
+    let block: str = header_block(cfg)
+    let nonces: bool = has_nonce(block)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = ""
+        if cfg.trust.len() > 0 && req.header(cfg.trust) is .Some(given) && is_plain_id(given) { id = given }
+        if id.len() == 0 {
+            let n = count.fetch_add(1, .Relaxed)
+            let ms = std.time.wall_ns() / 1_000_000
+            let low = std.hash.mix64(salt ^ n) & std.uuid.LOW_BITS
+            id = std.Uuid.v7_from(if ms > 0 { ms.to_u64() & 0xffff_ffff_ffff } else { 0 }, n & 0xfff, low).text()
+        }
+        let nonce = ""
+        if nonces { nonce = random_text(16) catch { _ => return problem(500, "") } }
+        Visit.begin(id.clone(), nonce.clone())
+        let r = http.App.handle(mut req)
+        Visit.begin("", "")
+        if nonces { r.headers.push(block.replace("{nonce}", nonce)) } else { r.headers.push(block) }
+        put(mut r, "X-Request-Id", id)
+        r
+    }
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(8)?
+    let v: u64 = 0
+    for i in 0..std.num.min(b.len(), 8u64) { v = v << 8 | b[i].to_u64() }
+    v
+}
+
+priv fn is_plain_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.len == 0 || b.len > 100 { return false }
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == ':') { return false } }
+    true
+}
+
+/// Lets pages of other origins call the app, by `http.CorsConfig`. Answers preflight requests itself.
+/// Nothing is allowed until you list it.
+pub layer Cors(move cfg: http.CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.cors_preflight(cfg) is .Some(answer) { return answer }
+        let r = http.App.handle(mut req)
+        req.apply_cors(mut r, cfg)
+        r
+    }
+}
+
+pub struct CsrfConfig {
+    /// Other origins whose pages may send forms and calls with cookies.
+    pub allow: Vec<str> = [],
+    pub paths: Paths = Paths {},
+}
+
+/// Refuses requests that change something and come from the page of another site, going by the
+/// `Sec-Fetch-Site` and `Origin` headers browsers send. Programs send neither and pass: they hold no
+/// cookies of your users.
+pub layer Csrf(move cfg: CsrfConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let safe = match req.method() { .Get | .Head | .Options | .Query => true, _ => false }
+        if !safe && cfg.paths.cover(req.path()) && !same_site(req, cfg.allow) {
+            return problem(403, "The request comes from another site.")
+        }
+        http.App.handle(mut req)
+    }
+}
+
+priv fn same_site(req: http.Request, allow: Vec<str>) -> bool {
+    let origin = req.header("Origin") ?? ""
+    if origin.len() > 0 && allow.contains(origin) { return true }
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" || site == "none" }
+    if origin.len() == 0 { return true }
+    let host = req.header("Host") ?? ""
+    let cut = std.text.find(origin, "://") ?? 0
+    cut > 0 && host.len() > 0 && origin[cut + 3..].clone().eq_ignore_ascii_case(host)
+}
+
+/// Refuses requests for a host you did not list, so that links built from `Host` cannot be aimed
+/// elsewhere. `*.example.com` allows every name below it.
+pub layer Hosts(move allow: Vec<str>): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if !host_allowed(allow, req.header("Host") ?? "") { return problem(421, "This server does not serve that host.") }
+        http.App.handle(mut req)
+    }
+}
+
+priv fn host_allowed(allow: Vec<str>, given: str) -> bool {
+    let host = std.text.ascii_lower_str(given)
+    if !host.starts_with("[") {
+        let end = std.text.find(host, ":") ?? host.len()
+        host = host[..end].clone()
+    }
+    if host.len() == 0 { return false }
+    for i in 0..allow.len() {
+        if allow[i].starts_with("*.") {
+            if host.len() > allow[i].len() - 1 && host.ends_with(allow[i][1..].clone()) { return true }
+        } else if allow[i] == host {
+            return true
+        }
+    }
+    false
+}
+
+pub struct AddressRules {
+    /// Networks such as `10.0.0.0/8` or `2001:db8::/32`. Empty allows all.
+    pub allow: Vec<str> = [],
+    /// Wins over `allow` when it is the more exact one.
+    pub deny: Vec<str> = [],
+    pub address: ClientAddress,
+    pub paths: Paths = Paths {},
+}
+
+/// A network that cannot be read.
+@derive(Eq, Show)
+pub struct BadNetwork { pub text: str }
+
+/// Lets requests in by the address of the client. Without an address nobody gets in.
+pub layer Addresses(move cfg: AddressRules): http.App needs { http.App } fails { BadNetwork } {
+    let table: trie.IpTable<bool> = address_table(cfg)?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if cfg.paths.cover(req.path()) {
+            let ok = match cfg.address.of(req) {
+                .Some(text) => address_ok(table, cfg.allow.len() == 0, text),
+                .None => false,
+            }
+            if !ok { return problem(403, "This address may not use the server.") }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+priv fn address_table(cfg: AddressRules) -> trie.IpTable<bool> fails { BadNetwork } {
+    let t = trie.IpTable.new<bool>()
+    for n in cfg.allow { t.insert(network(n)?, true) }
+    for n in cfg.deny { t.insert(network(n)?, false) }
+    t
+}
+
+priv fn network(text: str) -> trie.IpNet fails { BadNetwork } {
+    let whole = if text.contains("/") { text.clone() } else if text.contains(":") { "$text/128" } else { "$text/32" }
+    trie.IpNet.parse(whole) catch { _ => fail BadNetwork { text: text.clone() } }
+}
+
+priv fn address_ok(t: trie.IpTable<bool>, open: bool, text: str) -> bool {
+    let ip = std.sys.IpAddr.parse(text) catch { _ => return false }
+    match t.longest_prefix_view(ip) { .Some(ok) => ok.to_owned(), .None => open }
+}
+
+/// Picks the language of each request from `Accept-Language`, or from a cookie the reader set. See
+/// `exudate.kit.Messages` for the texts.
+pub layer Languages(move offered: Vec<str>, move cookie: str): http.App needs { http.App, Visit } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let chosen = http.Cookie.get(req.header("Cookie") ?? "", cookie) ?? ""
+        if !offered.contains(chosen) {
+            chosen = match exudate.kit.preferred(req.header("Accept-Language") ?? "", offered) {
+                .Some(i) => offered[i].clone(),
+                .None => if offered.len() > 0 { offered[0].clone() } else { "" },
+            }
+        }
+        Visit.set_language(chosen.clone())
+        let r = http.App.handle(mut req)
+        Visit.set_language("")
+        put(mut r, "Vary", "Accept-Language")
+        if chosen.len() > 0 && r.header("Content-Language") is .None { put(mut r, "Content-Language", chosen) }
+        r
+    }
+}

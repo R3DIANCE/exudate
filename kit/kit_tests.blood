@@ -77,7 +77,7 @@ test "basic credentials" {
 }
 
 test "API keys" {
-    let keys = ApiKeys {}
+    let keys = ApiKeys.new()
     let key = ApiKeys.key_of("live_", [3u8; 32])
     assert key.starts_with("live_") && key.len() == 48
     keys.add(ApiKeys.hash(key), KeyInfo { owner: "ada", scopes: ["posts.*"], expires: .Some(100) })
@@ -91,7 +91,7 @@ test "API keys" {
 }
 
 test "roles grant, include and do not loop" {
-    let a = Access {}
+    let a = Access.new()
     a.grant("reader", "posts.read")
     a.grant("editor", "posts.*")
     a.include("editor", "reader")
@@ -187,7 +187,7 @@ test "flags roll out steadily" {
     let f = Flags.from_json("[{\"name\":\"new-cart\",\"percent\":20,\"on_for\":[\"ada\"],\"off_for\":[\"bob\"]}]")?
     let on: u64 = 0
     let kept = true
-    let wide = Flags {}
+    let wide = Flags.new()
     wide.set(Flag { name: "new-cart", percent: 60.0 })
     for i in 0..10000 {
         let who = "user$i"
@@ -358,7 +358,7 @@ test "readers of a feed go at their own pace" {
 }
 
 test "topics" {
-    let t = Topics {}
+    let t = Topics.new()
     assert t.join("a", 1) && t.join("a", 2) && t.join("b", 1) && !t.join("a", 1)
     assert t.members("a").len == 2 && t.members("none").len == 0
     assert t.leave("a", 2) && !t.leave("a", 2) && t.members("a").len == 1

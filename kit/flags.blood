@@ -13,6 +13,8 @@ pub struct Flag {
 
 pub struct Flags { priv all: Map<str, Flag> = Map.new<str, Flag>() }
 
+pub fn Flags.new() -> Flags { Flags {} }
+
 /// Flags from a JSON list of [[Flag]].
 pub fn Flags.from_json(text: str) -> Flags fails { std.json.Bad } {
     let f = Flags {}

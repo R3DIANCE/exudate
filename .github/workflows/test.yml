@@ -20,6 +20,7 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       # Each package as other projects get it: added as a dependency, where stricter rules apply.

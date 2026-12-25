@@ -1,0 +1,185 @@
+namespace exudate_tests
+
+test "big text is compressed, small text is not" {
+    provide { std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Compress(exudate.CompressConfig {}) } {
+        let plain = get("/big")
+        assert plain.header("Content-Encoding") is .None
+        assert plain.header("Vary") == .Some("Accept-Encoding")
+        let gz = get("/big", "Accept-Encoding: gzip, br\r\n")
+        assert gz.header("Content-Encoding") == .Some("gzip")
+        assert gz.body.len() * 5 < plain.body.len()
+        assert http.decode_content("gzip", gz.body.as_bytes(), 1_000_000)? == plain.body.as_bytes().to_vec()
+        let z = get("/big", "Accept-Encoding: gzip, zstd\r\n")
+        assert z.header("Content-Encoding") == .Some("zstd")
+        assert http.decode_content("zstd", z.body.as_bytes(), 1_000_000)? == plain.body.as_bytes().to_vec()
+        assert get("/big", "Accept-Encoding: zstd;q=0, gzip\r\n").header("Content-Encoding") == .Some("gzip")
+        assert get("/big", "Accept-Encoding: identity\r\n").header("Content-Encoding") is .None
+        assert get("/notes", "Accept-Encoding: gzip\r\n").header("Content-Encoding") is .None
+    }
+}
+
+test "an unchanged reply is answered with 304" {
+    provide { std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Etags } {
+        let a = get("/notes")
+        let tag = a.header("ETag") ?? ""
+        assert tag.len() > 4
+        let b = get("/notes", "If-None-Match: $tag\r\n")
+        assert b.status == 304
+        assert b.body.len() == 0
+        assert b.header("ETag") == .Some(tag.clone())
+        let _ = http.call(.Post, "/notes", "Content-Type: application/json\r\n", "{\"text\":\"a\"}")
+        assert get("/notes", "If-None-Match: $tag\r\n").status == 200
+        assert get("/nothing").header("ETag") is .None
+    }
+}
+
+test "replies are kept, but never those for one person" {
+    provide {
+        std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, NotesLive, Notes.Http.App,
+        exudate.ReplyCache.Memory(100_000), exudate.Cached(exudate.CachedConfig { ttl: 60, by: ["Accept-Language"] }),
+    } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1000))
+        assert get("/notes").header("X-Cache") == .Some("MISS")
+        let hit = get("/notes")
+        assert hit.header("X-Cache") == .Some("HIT")
+        assert body(hit) == "[]"
+        assert get("/notes?a=1").header("X-Cache") == .Some("MISS")
+        assert get("/notes", "Accept-Language: de\r\n").header("X-Cache") == .Some("MISS")
+        assert get("/notes", "Accept-Language: de\r\n").header("X-Cache") == .Some("HIT")
+        assert get("/notes", "Cookie: a=b\r\n").header("X-Cache") is .None
+        assert get("/notes", "Authorization: Bearer x\r\n").header("X-Cache") is .None
+        assert get("/notes/9").header("X-Cache") == .Some("MISS")
+        assert get("/notes/9").header("X-Cache") == .Some("MISS")
+        let _ = http.call(.Post, "/notes", "Content-Type: application/json\r\n", "{\"text\":\"a\"}")
+        assert body(get("/notes")) == "[]"
+        exudate.ReplyCache.forget("/notes")
+        assert body(get("/notes")).contains("\"a\"")
+        std.sys.Clock.TestControl.advance(std.time.seconds(61))
+        assert get("/notes").header("X-Cache") == .Some("MISS")
+    }
+}
+
+/// Counts how often it runs, and fails when asked to.
+layer Pay: http.App {
+    let runs: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/{what}", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let n = runs.fetch_add(1, .Relaxed) + 1
+        if (req.param(0) ?? "") == "fail" { return http.Response.text(500, "$n") }
+        http.Response.text(201, "$n").with_added_header("Set-Cookie", "a=b").with_added_header("X-Run", "$n")
+    }
+}
+
+test "a request with an idempotency key runs once" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, Pay, exudate.OnceStore.Memory(2), exudate.Once(exudate.OnceConfig { ttl: 100 }) } {
+        let one = "Idempotency-Key: one\r\n"
+        assert body(http.call(.Post, "/pay", one, "5")) == "1"
+        let again = http.call(.Post, "/pay", one, "5")
+        assert again.status == 201
+        assert body(again) == "1"
+        assert again.header("X-Run") == .Some("1")
+        assert again.header("Idempotent-Replayed") == .Some("true")
+        assert again.header("Set-Cookie") is .None
+        assert http.call(.Post, "/pay", one, "6").status == 422
+        assert http.call(.Post, "/other", one, "5").status == 422
+        assert body(http.call(.Post, "/pay", "", "5")) == "2"
+        // A failure may be tried again.
+        let two = "Idempotency-Key: two\r\n"
+        assert body(http.call(.Post, "/fail", two, "5")) == "3"
+        assert body(http.call(.Post, "/fail", two, "5")) == "4"
+        assert body(http.call(.Post, "/pay", two, "5")) == "5"
+        // Full: refused, not run without protection.
+        assert http.call(.Post, "/pay", "Idempotency-Key: three\r\n", "5").status == 503
+        std.sys.Clock.TestControl.advance(std.time.seconds(101))
+        assert body(http.call(.Post, "/pay", "Idempotency-Key: three\r\n", "5")) == "6"
+    }
+}
+
+test "a key that is still running gets 409" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, Pay, exudate.OnceStore.Memory(5), exudate.Once(exudate.OnceConfig { required: true }) } {
+        assert http.call(.Post, "/pay", "", "5").status == 400
+        assert http.call(.Post, "/pay", "Idempotency-Key: ${"k".repeat(256)}\r\n", "5").status == 400
+        let key = std.enc.hex_32(std.crypto.sha256("0:k"))
+        let print = std.enc.hex_32(std.crypto.sha256("POST /pay?\n5"))
+        assert exudate.OnceStore.begin(key, print, 1000, 0)? is .New
+        assert http.call(.Post, "/pay", "Idempotency-Key: k\r\n", "5").status == 409
+    }
+}
+
+test "too many requests are held off, each client by itself" {
+    let cfg = exudate.LimitConfig { rate: ratelimit.Rate.per_minute(60), burst: 3, by: .Header("X-Who"), max_clients: 2 }
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Limit(cfg.clone()) } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1000))
+        for _ in 0..3 { assert get("/notes", "X-Who: a\r\n").status == 200 }
+        let no = get("/notes", "X-Who: a\r\n")
+        assert no.status == 429
+        assert no.header("Retry-After") == .Some("1")
+        assert get("/notes", "X-Who: b\r\n").status == 200
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert get("/notes", "X-Who: a\r\n").status == 200
+        assert get("/notes", "X-Who: a\r\n").status == 429
+        // Beyond max_clients, everyone new shares one count.
+        let ok: u64 = 0
+        for i in 0..20u64 { if get("/notes", "X-Who: new$i\r\n").status == 200 { ok += 1 } }
+        assert ok <= 4
+        assert ok > 0
+    }
+}
+
+test "health checks tell load balancers when to stop" {
+    provide { std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Ready.Live, exudate.Health(exudate.HealthConfig {}) } {
+        assert get("/livez").status == 200
+        assert body(get("/readyz")).contains("\"ok\"")
+        exudate.Ready.down("database", "password authentication failed for user x")
+        let r = get("/readyz")
+        assert r.status == 503
+        assert body(r).contains("database") && !body(r).contains("password")
+        assert get("/livez").status == 200
+        exudate.Ready.up("database")
+        assert get("/readyz").status == 200
+        assert get("/notes").status == 200
+    }
+}
+
+test "times are shown in milliseconds" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Timed("app") } {
+        std.sys.Clock.TestControl.set_step(std.time.nanos(1_234_000))
+        let t = get("/notes").header("Server-Timing") ?? ""
+        assert t == "app;dur=1.234"
+    }
+}
+
+test "errors are problem details with the id of the request, and keep secrets" {
+    provide { std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Problems, exudate.Requests(exudate.RequestsConfig {}) } {
+        let r = get("/nothing")
+        assert r.status == 404
+        assert r.content_type.starts_with("application/problem+json")
+        assert body(r).contains("urn:uuid:${r.header("X-Request-Id") ?? "?"}")
+        let b = get("/broken")
+        assert b.status == 500
+        assert !body(b).contains("EIO") && !body(b).contains("/secret")
+        assert http.call(.Post, "/notes", "Content-Type: application/json\r\n", "{").status == 422
+        assert get("/notes").status == 200
+    }
+}
+
+test "the API describes itself" {
+    let cfg = exudate.ApiDocsConfig { title: "Notes <1>", contracts: [Notes.Http.contract()] }
+    provide { std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.ApiDocs(cfg.clone()) } {
+        let doc = std.json.Cursor.new(get("/openapi.json").body.as_bytes())
+        assert doc.field("openapi")?.as_str()? == "3.1.0"
+        let one = doc.field("paths")?.field("/notes/{id}")?.field("get")?
+        assert one.field("parameters")?.index(0)?.field("in")?.as_str()? == "path"
+        assert one.field("parameters")?.index(0)?.field("schema")?.field("type")?.as_str()? == "integer"
+        assert one.field("parameters")?.index(1)?.field("required")?.as_bool()? == false
+        assert one.field("responses")?.get_field("default")? is .Some(_)
+        let add = doc.field("paths")?.field("/notes")?.field("post")?
+        assert add.field("requestBody")?.field("content")?.field("application/json")?.field("schema")?.field("$$ref")?.as_str()? == "#/components/schemas/NewNote"
+        assert add.field("responses")?.get_field("201")? is .Some(_)
+        assert doc.field("components")?.field("schemas")?.get_field("Note")? is .Some(_)
+        let page = get("/docs")
+        assert body(page).contains("Notes &lt;1&gt;")
+        assert !body(page).contains("http://") && !body(page).contains("https://") && !body(page).contains("<script")
+        assert body(get("/llms.txt")).contains("- `GET /notes/{id}`")
+    }
+}

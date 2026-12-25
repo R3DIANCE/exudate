@@ -1,0 +1,145 @@
+/// What the parts of a stack know about the request being answered.
+namespace exudate
+
+/// Who sent a request, as found by one of the sign-in layers.
+@derive(Eq, Show)
+pub struct Caller {
+    /// Subject of a token, owner of an API key, or user name.
+    pub id: str,
+    pub roles: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    /// The payload of a verified token as JSON, or nothing.
+    pub claims: str = "",
+}
+
+/// Facts about the current request, for handlers and other layers.
+///
+/// It holds one request at a time. That fits `http.serve`, which handles requests one after the
+/// other. A server with several threads needs its own stack on each.
+pub service Visit {
+    /// An id for logs, the same as in the `X-Request-Id` header.
+    fn id() -> str
+    /// The nonce of the Content-Security-Policy, for inline scripts and styles.
+    fn nonce() -> str
+    fn caller() -> Option<Caller>
+    /// The language to answer in, when the [[Languages]] layer is there.
+    fn language() -> str
+    /// Starts a request, and clears what the last one left.
+    fn begin(move id: str, move nonce: str)
+    /// Replaces the caller and returns the one before.
+    fn swap_caller(move caller: Option<Caller>) -> Option<Caller>
+    /// The id of the last caller, once. It is for logs, which are written when the request is over
+    /// and `caller` is empty again.
+    fn take_last_caller() -> str
+    fn set_language(move language: str)
+}
+
+priv struct Seen { id: str = "", nonce: str = "", caller: Option<Caller> = .None, language: str = "", last: str = "" }
+
+pub layer Visit.Live: Visit {
+    let now: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
+    fn id() -> str { now.with { s => s.id.clone() } }
+    fn nonce() -> str { now.with { s => s.nonce.clone() } }
+    fn caller() -> Option<Caller> { now.with { s => s.caller.clone() } }
+    fn language() -> str { now.with { s => s.language.clone() } }
+    fn begin(move id: str, move nonce: str) {
+        now.with { mut s =>
+            s.id = move id
+            s.nonce = move nonce
+            s.caller = .None
+            s.language = ""
+        }
+    }
+    fn swap_caller(move caller: Option<Caller>) -> Option<Caller> {
+        now.with { mut s =>
+            if caller is .Some(c) { s.last = c.id.clone() }
+            std.mem.replace(mut s.caller, move caller)
+        }
+    }
+    fn take_last_caller() -> str { now.with { mut s => std.mem.replace(mut s.last, "") } }
+    fn set_language(move language: str) {
+        now.with { mut s => s.language = move language }
+    }
+}
+
+/// Which paths a layer applies to: those under `only`, or all when it is empty, without those under
+/// `except`. A path covers itself and everything below it, so `/admin` covers `/admin/users` and not
+/// `/administrator`.
+pub struct Paths {
+    pub only: Vec<str> = [],
+    pub except: Vec<str> = [],
+}
+
+pub fn Paths.cover(p: Paths, path: [u8]) -> bool {
+    for i in 0..p.except.len() { if is_under(p.except[i], path) { return false } }
+    if p.only.len() == 0 { return true }
+    for i in 0..p.only.len() { if is_under(p.only[i], path) { return true } }
+    false
+}
+
+/// Compares the way the router reads a path: a percent-escape counts as the byte it stands for, so a
+/// guard on `/admin` also sees `/%61dmin`.
+priv fn is_under(prefix: [u8], path: [u8]) -> bool {
+    let n = prefix.len
+    if n > 0 && prefix[n - 1] == '/' { n -= 1 }
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if at >= path.len { return false }
+        let b = path[at]
+        at += 1
+        if b == '%' && at + 1 < path.len {
+            if std.enc.hex_nibble(path[at]) is .Some(hi) && std.enc.hex_nibble(path[at + 1]) is .Some(lo) {
+                b = hi * 16 + lo
+                at += 2
+            }
+        }
+        if b != prefix[i] { return false }
+        i += 1
+    }
+    at >= path.len || path[at] == '/'
+}
+
+/// Where the address of a client comes from. Blood's server does not tell it to handlers, so it has
+/// to be in a header a proxy of yours sets.
+pub enum ClientAddress {
+    /// The entry of `X-Forwarded-For` that many places from the right, counting from 1: the number of
+    /// proxies of yours in front. Entries further left can be made up by the client.
+    ForwardedFor { proxies: u64 },
+    /// A header your proxy always overwrites, such as `Fly-Client-IP` or `CF-Connecting-IP`.
+    Header { name: str },
+}
+
+/// The address, or `None` when the header is missing or too short.
+pub fn ClientAddress.of(from: ClientAddress, req: http.Request) -> Option<str> {
+    match from {
+        .Header { name } => match req.header(name) { .Some(v) => if v.len() > 0 { .Some(v) } else { .None }, .None => .None },
+        .ForwardedFor { proxies } => {
+            let .Some(all) = req.header("X-Forwarded-For") else { return .None }
+            let parts = all.split(",")
+            if proxies == 0 || proxies > parts.len() { return .None }
+            let one = parts[parts.len() - proxies].trim()
+            if one.len() == 0 { .None } else { .Some(one) }
+        }
+    }
+}
+
+/// Adds a header to a reply. A name or value that would break the reply is left out.
+priv fn put(mut r: http.Response, name: str, value: str) {
+    let old = std.mem.replace(mut r, http.Response.empty(200))
+    r = old.with_added_header(name, value)
+}
+
+priv fn problem(status: u16, detail: str) -> http.Response { http.problem(status, detail) }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Seconds since 1970.
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
+priv fn random_text(bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(bytes)?, .UrlNoPad)
+}
