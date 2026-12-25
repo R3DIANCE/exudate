@@ -1,4 +1,4 @@
-"""Compares servers over loopback HTTP: http_bench.py CONFIG.json OHA ROUNDS SECONDS
+"""Measures one or more servers over loopback HTTP: http_bench.py CONFIG.json OHA ROUNDS SECONDS
 
 CONFIG.json maps a name to the command that starts a server; the port and the mode ("" or "cors") are
 appended. Servers take turns, in a new order every round, one at a time. Nothing else should run.
@@ -44,7 +44,7 @@ try:
         for mode in ("", "cors"):
             port += 1
             began = time.perf_counter()
-            p = subprocess.Popen(command + [str(port)] + ([mode] if mode else []), stdout=subprocess.DEVNULL, env={**os.environ, "NODE_ENV": "production"})
+            p = subprocess.Popen(command + [str(port)] + ([mode] if mode else []), stdout=subprocess.DEVNULL, env={**os.environ})
             while True:
                 try:
                     # Windows needs half a second to refuse a connection, so do not wait for that.

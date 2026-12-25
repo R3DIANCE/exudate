@@ -3,7 +3,7 @@
 /// parts you provide. Early: Blood's TLS and cryptography under it are pre-alpha and unaudited.
 Package {
     name: "exudate"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Env, .Stdio]
     deps: [

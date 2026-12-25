@@ -24,7 +24,7 @@ def folder(entry):
     if not to.exists():
         shutil.copytree(here / "entry", to)
         d = to / "Dockerfile"
-        d.write_text(d.read_text().replace("ARG EXUDATE=v0.1.0", f"ARG EXUDATE={commit}"))
+        d.write_text(re.sub("ARG EXUDATE=.*", f"ARG EXUDATE={commit}", d.read_text()))
     return name
 
 

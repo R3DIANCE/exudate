@@ -114,8 +114,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.0", path: "kit" } }
+        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "kit" } }
     ]
     grants: [
         Grant { via: ["exudate", "schedule"], caps: [.Clock] }
@@ -128,7 +128,7 @@ Package {
 Then run `blood pkg lock` and `blood run main`. The same from the command line:
 
 ```sh
-blood pkg add github:R3DIANCE/exudate@v0.1.0 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:R3DIANCE/exudate@v0.1.1 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 It lists the `grants` to add before it changes anything.

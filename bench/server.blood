@@ -1,4 +1,4 @@
-/// The server that `tools/http_bench.py` compares with the other frameworks.
+/// The server that `tools/http_bench.py` measures.
 namespace bench.server
 
 @derive(std.Json)

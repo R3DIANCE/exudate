@@ -2,7 +2,7 @@
 /// traces that follow a request across services, ready for an OpenTelemetry collector.
 Package {
     name: "exudate.observe"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Env, .Stdio]
     deps: [
