@@ -175,7 +175,7 @@ test "a server that stops finishes what it began" {
                 let idle = fork { talk(port, "") }
                 let short = fork { talk(port, ask_for("/nap/300")) }
                 let long = fork { talk(port, ask_for("/nap/20000")) }
-                let r = provide { exudate.Visit.Live, SlowLive, Slow.Http.App } {
+                let r = provide { std.Log.Null, exudate.Visit.Live, SlowLive, Slow.Http.App } {
                     exudate.serve_until(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 600 }, exudate.ServeConfig { system }, { _ => std.sys.Clock.now() - from > 150_000_000 })
                 }
                 assert r is .Ok(_)
@@ -235,7 +235,7 @@ test "a request waits for a socket of the app" {
                     std.sys.Clock.sleep(std.time.millis(100))
                     std.sys.Net.send(far, "two") ?? ()
                 }
-                let r = provide { exudate.Visit.Live, ListeningLive(near.borrow().raw_fd()), Listening.Http.App } {
+                let r = provide { std.Log.Null, exudate.Visit.Live, ListeningLive(near.borrow().raw_fd()), Listening.Http.App } {
                     exudate.serve_until(listener, http.ServeOptions { tick_ms: .Some(5) }, exudate.ServeConfig { system }, { _ => done.load(.Acquire) })
                 }
                 talker.join_ok()

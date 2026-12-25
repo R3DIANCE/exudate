@@ -26,10 +26,11 @@ priv struct Rig {
 }
 
 /// False when there is no ring here, and nothing was served.
-priv fn ring_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor, done: |u64| -> bool) -> bool needs { http.App, Waits, Crew, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn ring_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor, done: |u64| -> bool) -> bool needs { http.App, Waits, Crew, std.Log, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(door) = std.sys.Net.native_fd(listener) else { return false }
     let .Some(ring) = std.sys.Uring.open(door) else { return false }
     if std.sys.UringWake.open(door) is .Some(w) { Crew.hang(Bell { ring: [move w] }) }
+    std.Log.info("serving with io_uring")
     let r = try ring_turns(listener, options, mut f, mut ring, done)
     std.sys.Uring.close(move ring)
     Crew.take_down()

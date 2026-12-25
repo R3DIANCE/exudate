@@ -58,7 +58,7 @@ priv fn one_copy(port: u16, shared: bool, options: http.ServeOptions, serve: |st
 /// How the server hears from its connections.
 @derive(Eq, Show, Copy)
 pub enum System {
-    /// The faster one that works here.
+    /// io_uring on Linux, and `Poll` where that is missing.
     Best,
     /// epoll, kqueue, or what Windows has.
     Poll,
@@ -74,19 +74,26 @@ pub struct ServeConfig {
     pub system: System = .Best,
 }
 
+/// Serves the app around it on a port of this computer, for this computer only.
+pub fn serve(port: u16, config: ServeConfig = ServeConfig {}) -> Result<(), ServeError> needs { http.App, Waits, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let listener = http.listen(port) catch { e => return .Err(ServeError { message: "port $port: $e" }) }
+    defer std.sys.Net.close_quiet(move listener)
+    serve_listener(listener, http.ServeOptions {}, config)
+}
+
 /// Serves the app around it on a listener from [[on_cores]] or `http.listen`. Handlers can wait here
-/// without holding up others, see [[Waits]].
-pub fn serve_listener(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig = ServeConfig {}) -> Result<(), ServeError> needs { http.App, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+/// without holding up others, see [[Waits]]. It tells `std.Log` which [[System]] it uses.
+pub fn serve_listener(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig = ServeConfig {}) -> Result<(), ServeError> needs { http.App, Waits, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     serve_until(listener, options, config, { _ => false })
 }
 
 /// The same, until `done` is true. It is asked every `tick_ms`, with the milliseconds of the clock. Then
 /// no new connections come in, and those that are busy have `drain_ms` to finish.
-pub fn serve_until(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, done: |u64| -> bool) -> Result<(), ServeError> needs { http.App, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn serve_until(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, done: |u64| -> bool) -> Result<(), ServeError> needs { http.App, Waits, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     provide { Crew.None } { serve_here(listener, options, config, done) }
 }
 
-priv fn serve_here(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, done: |u64| -> bool) -> Result<(), ServeError> needs { http.App, Waits, Crew, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn serve_here(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, done: |u64| -> bool) -> Result<(), ServeError> needs { http.App, Waits, Crew, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let mark = random_text(24) catch { _ => return .Err(ServeError { message: "no random bytes" }) }
     provide { Watch(mark.clone()) } {
         try {
@@ -94,12 +101,13 @@ priv fn serve_here(listener: std.os.Fd, options: http.ServeOptions, config: Serv
             let most: u64 = if options.max_conns == 0 { 10_000 } else { options.max_conns }
             let f = Floor { router, cfg: options.config, most, waits: config.clone(), mark }
             Waits.allow(config.waiting)
-            if config.system == .Ring {
-                if ring_loop(listener, options, mut f, done)? { .Ok(()) } else { .Err(ServeError { message: "no io_uring here" }) }
-            } else {
-                poll_loop(listener, options, mut f, done)?
-                .Ok(())
+            if config.system != .Poll && std.os.linux() {
+                if ring_loop(listener, options, mut f, done)? { return .Ok(()) }
+                if config.system == .Best { std.Log.info("no io_uring here, serving with epoll") }
             }
+            if config.system == .Ring { return .Err(ServeError { message: "no io_uring here" }) }
+            poll_loop(listener, options, mut f, done)?
+            .Ok(())
         } catch {
             std.sys.IoError { path, kind } => .Err(ServeError { message: "$path: $kind" }),
             http.RouteConflict.Duplicate { path, .. } => .Err(ServeError { message: "two routes for $path" }),
@@ -117,7 +125,7 @@ pub struct WorkersConfig {
 
 /// Like [[serve_until]], with threads beside it that do what handlers give to [[work]].
 pub fn serve_with_workers(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, workers: WorkersConfig, done: |u64| -> bool) -> Result<(), ServeError>
-    needs { http.App, Waits, Worker, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { http.App, Waits, Worker, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let threads = std.num.max(workers.threads, 1u64)
     provide { Crew.Live(workers.queue) } {
         scope {

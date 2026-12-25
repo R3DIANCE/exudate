@@ -26,6 +26,17 @@ jobs:
           . arena/pins.env
           curl -fsSL --retry 5 -o dataset.json "https://raw.githubusercontent.com/http-arena/HttpArena/$HTTPARENA/data/dataset.json"
       - run: python3 arena/soak.py fuzz ./server dataset.json ${{ inputs.cases }}
+      # Docker's own rules forbid io_uring. The server has to notice, and serve with epoll.
+      - name: Without io_uring
+        run: |
+          run() { docker run --rm -d --name "$1" --network host -v "$PWD:/w:ro" ubuntu:24.04 /w/server "$2" /w/dataset.json $3; }
+          run best 9001; run ring 9002 ring; sleep 2
+          curl -fsS "http://127.0.0.1:9001/baseline11?a=20&b=22" | grep -x 42
+          if curl -fsS -m 2 http://127.0.0.1:9002/baseline11; then exit 1; fi
+          docker exec best sh -c 'ls -l /proc/1/fd' | tee fds; grep -q eventpoll fds; ! grep -q io_uring fds
+          docker kill best
+          ./server 9003 dataset.json & sleep 1
+          ls -l /proc/$!/fd | tee fds; grep -q io_uring fds; kill $!
   soak:
     runs-on: ubuntu-24.04
     timeout-minutes: 240

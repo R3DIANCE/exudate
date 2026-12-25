@@ -161,7 +161,7 @@ fn with_system(system: exudate.System, options: http.ServeOptions, given: exudat
             client(port)
         }
         let r: Result<(), exudate.ServeError> = try { provide {
-            exudate.Visit.Live, SlowLive, Slow.Http.App,
+            std.Log.Null, exudate.Visit.Live, SlowLive, Slow.Http.App,
             exudate.MemoryOnce(100), exudate.Once(exudate.OnceConfig {}),
             exudate.Limit(exudate.LimitConfig { rate, burst: 2, paths: exudate.Paths { only: ["/naps"] } }),
             exudate.Requests(exudate.RequestsConfig {}),

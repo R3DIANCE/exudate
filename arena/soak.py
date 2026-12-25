@@ -121,7 +121,9 @@ def exchange(port, parts, pause):
                 got += b
         except socket.timeout: return bytes(got) + b"<no end>", True
         except OSError: whole = False
-    return re.sub(rb"Date: [^\r]*", b"Date:", bytes(got)), whole
+    got = re.sub(rb"Date: [^\r]*", b"Date:", bytes(got))
+    # Which of the two it is depends on how much had arrived when the server looked.
+    return re.sub(rb"(?s)HTTP/1\.1 4(00 Bad Request|31 Request Header Fields Too Large)\r\n.*Connection: close\r\n.*", b"HTTP/1.1 400 or 431, closed", got), whole
 
 
 def replies(data, limit=10**9):
@@ -149,7 +151,7 @@ def fuzz_part(ports, seed, cases, out):
         for (way, _), (data, whole) in zip(ports.items(), all_):
             same = data == first if whole and sure else data.startswith(first) or first.startswith(data)
             if not same or data.endswith(b"<no end>"):
-                bad.append(f"seed {seed} case {case} {way}\n  sent {parts!r:.1500}\n  {list(ports)[0]}: {first!r:.600}\n  {way}: {data!r:.600}")
+                bad.append(f"seed {seed} case {case} {way}\n  sent {parts!r:.700}\n  {list(ports)[0]}: {first!r:.300} .. {first[-200:]!r}\n  {way}: {data!r:.300} .. {data[-200:]!r}")
         for m in re.findall(rb"HTTP/1\.1 (\d{3})", first): seen[m.decode()] = seen.get(m.decode(), 0) + 1
         if case % 50 == 0:
             for way, p in ports.items():
