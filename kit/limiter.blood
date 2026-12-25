@@ -1,0 +1,78 @@
+/// Counting how often somebody comes.
+namespace exudate.kit
+
+/// So many in a span of time.
+@derive(Eq, Show, Copy)
+pub struct Rate { pub count: u64, pub nanos: u64 }
+
+pub fn Rate.per_second(count: u64) -> Rate { Rate { count, nanos: 1_000_000_000 } }
+pub fn Rate.per_minute(count: u64) -> Rate { Rate { count, nanos: 60_000_000_000 } }
+pub fn Rate.per_hour(count: u64) -> Rate { Rate { count, nanos: 3_600_000_000_000 } }
+
+/// A rate, burst or number of names of zero, or one too large to compute with.
+@derive(Eq, Show)
+pub struct BadRate {}
+
+/// Lets a rate per name through. A name gets its tries back evenly (GCRA), so there is no moment at
+/// which twice the rate fits, and all it costs to remember is one number per name.
+pub struct Limiter {
+    /// When the tries of a name are all back.
+    priv full_at: std.SecureMap<str, u64>,
+    priv shared: u64,
+    priv step: u64,
+    priv burst: u64,
+    priv max: u64,
+    priv sweep_at: u64,
+}
+
+/// `burst` is how many may come at once. Beyond `max_names` all new names share one count, so made-up
+/// names neither fill the memory nor get around the limit. Get `key` from
+/// `std.crypto.SipKey.random()`.
+pub fn Limiter.new(rate: Rate, burst: u64, max_names: u64, key: std.crypto.SipKey) -> Limiter fails { BadRate } {
+    if rate.count == 0 || rate.nanos < rate.count || burst == 0 || max_names == 0 { fail BadRate {} }
+    // Rounded up, so never more than the rate.
+    let step = (rate.nanos - 1) / rate.count + 1
+    if burst > 0x4000_0000_0000_0000 / step { fail BadRate {} }
+    Limiter { full_at: std.SecureMap.with_key<str, u64>(key), shared: 0, step, burst: burst * step, max: max_names, sweep_at: 0 }
+}
+
+/// How many names are remembered.
+pub fn Limiter.len(l: Limiter) -> u64 { l.full_at.len() }
+
+/// Counts one try of `name`. Returns `None` when it may pass, else the nanoseconds until the next one
+/// may; those that may not pass are not counted. `now` is a clock in nanoseconds. The empty name is
+/// the shared count.
+pub fn Limiter.take(mut l: Limiter, name: str, now: u64) -> Option<u64> {
+    if name.len() == 0 { return l.take_shared(now) }
+    match l.full_at.index_of_str_opt(name) {
+        .Some(i) => {
+            let v = l.full_at.values_view_mut()
+            let (next, wait) = gcra(v[i], now, l.step, l.burst)
+            v[i] = next
+            wait
+        }
+        .None => {
+            if l.full_at.len() >= l.max && now >= l.sweep_at {
+                // Names with all tries back need not be remembered. Looking for them takes a while, so
+                // not for every name.
+                l.full_at.retain({ _, t => t > now })
+                l.sweep_at = now + l.burst
+            }
+            if l.full_at.len() >= l.max { return l.take_shared(now) }
+            l.full_at.insert(name.clone(), now + l.step)
+            .None
+        }
+    }
+}
+
+priv fn Limiter.take_shared(mut l: Limiter, now: u64) -> Option<u64> {
+    let (next, wait) = gcra(l.shared, now, l.step, l.burst)
+    l.shared = next
+    wait
+}
+
+@inline
+priv fn gcra(full_at: u64, now: u64, step: u64, burst: u64) -> (u64, Option<u64>) {
+    let next = std.num.max(full_at, now) + step
+    if next - now > burst { (full_at, .Some(next - now - burst)) } else { (next, .None) }
+}

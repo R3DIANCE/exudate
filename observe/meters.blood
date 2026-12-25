@@ -1,0 +1,206 @@
+/// Numbers for Prometheus.
+namespace exudate.observe
+
+/// Counts what happens, by name and labels, and writes it in the OpenMetrics format.
+///
+/// Characters that a name may not have become `_`. After 10,000 different sets of labels new ones are
+/// dropped, and counted in `meters_dropped`: never put ids or paths into a label.
+pub service Meters {
+    /// One request answered, in `ns` nanoseconds.
+    fn record(method: str, route: str, status: u16, ns: u64)
+    /// Adds to a counter.
+    fn count(name: str, labels: [(str, str)], by: u64)
+    /// Sets a gauge, such as the length of a queue.
+    fn gauge(name: str, labels: [(str, str)], value: f64)
+    /// Adds a time to a histogram. End the name with `_seconds`.
+    fn time(name: str, labels: [(str, str)], ns: u64)
+    fn text() -> str
+}
+
+/// `prefix` goes before each name, with a `_`, and may be empty.
+pub layer Meters.Live(move prefix: str): Meters {
+    let all: std.sync.Mutex<Table> = std.sync.Mutex.new<Table>(Table {})
+    fn record(method: str, route: str, status: u16, ns: u64) {
+        all.with { mut t =>
+            t.start(prefix, "http_requests")
+            t.label("method", method)
+            t.label("route", route)
+            t.label_number("status", status.to_u64())
+            if t.series(.Counter) is .Some(i) { t.list[i].count += 1 }
+            t.start(prefix, "http_request_seconds")
+            t.label("method", method)
+            t.label("route", route)
+            if t.series(.Histogram) is .Some(i) { t.list[i].observe(ns) }
+        }
+    }
+    fn count(name: str, labels: [(str, str)], by: u64) {
+        all.with { mut t =>
+            t.start(prefix, name)
+            for i in 0..labels.len { t.label(labels[i].0, labels[i].1) }
+            if t.series(.Counter) is .Some(i) { t.list[i].count += by }
+        }
+    }
+    fn gauge(name: str, labels: [(str, str)], value: f64) {
+        all.with { mut t =>
+            t.start(prefix, name)
+            for i in 0..labels.len { t.label(labels[i].0, labels[i].1) }
+            if t.series(.Gauge) is .Some(i) { t.list[i].value = value }
+        }
+    }
+    fn time(name: str, labels: [(str, str)], ns: u64) {
+        all.with { mut t =>
+            t.start(prefix, name)
+            for i in 0..labels.len { t.label(labels[i].0, labels[i].1) }
+            if t.series(.Histogram) is .Some(i) { t.list[i].observe(ns) }
+        }
+    }
+    fn text() -> str { all.with { t => t.text(prefix) } }
+}
+
+priv const MAX_SERIES: u64 = 10_000
+
+/// Upper ends of the buckets in nanoseconds, and as they are written.
+priv const ENDS: [(u64, str); 11] = [
+    (5_000_000, "0.005"), (10_000_000, "0.01"), (25_000_000, "0.025"), (50_000_000, "0.05"), (100_000_000, "0.1"), (250_000_000, "0.25"),
+    (500_000_000, "0.5"), (1_000_000_000, "1.0"), (2_500_000_000, "2.5"), (5_000_000_000, "5.0"), (10_000_000_000, "10.0"),
+]
+
+@derive(Copy, Eq)
+priv enum Kind { Counter, Gauge, Histogram }
+
+priv struct Family { name: str, kind: Kind }
+
+priv struct Series {
+    family: u64,
+    /// As written between the braces.
+    labels: str,
+    count: u64 = 0,
+    value: f64 = 0.0,
+    sum_ns: u64 = 0,
+    buckets: Vec<u64> = [],
+}
+
+priv struct Table {
+    families: Vec<Family> = [],
+    list: Vec<Series> = [],
+    /// From the name and labels to the place in `list`.
+    index: Map<str, u64> = Map.new<str, u64>(),
+    /// The name and labels being looked up. Kept, so that known ones cost no allocation.
+    key: str = "",
+    name_len: u64 = 0,
+    dropped: u64 = 0,
+}
+
+priv fn Table.start(mut t: Table, prefix: str, name: str) {
+    t.key.clear()
+    push_name(mut t.key, prefix)
+    if prefix.len() > 0 { t.key.push("_") }
+    push_name(mut t.key, name)
+    if t.key.len() == 0 { t.key.push("_") }
+    t.name_len = t.key.len()
+    t.key.push("{")
+}
+
+priv fn Table.label(mut t: Table, name: str, value: str) {
+    t.next_label(name)
+    let b: [u8] = value
+    let from: u64 = 0
+    for i in 0..b.len {
+        let with = match b[i] { '\\' => "\\\\", '"' => "\\\"", '\n' => "\\n", _ => continue }
+        t.key.push(value[from..i])
+        t.key.push(with)
+        from = i + 1
+    }
+    t.key.push(value[from..])
+    t.key.push("\"")
+}
+
+priv fn Table.label_number(mut t: Table, name: str, value: u64) {
+    t.next_label(name)
+    t.key.push_u64(value)
+    t.key.push("\"")
+}
+
+priv fn Table.next_label(mut t: Table, name: str) {
+    if t.key.len() > t.name_len + 1 { t.key.push(",") }
+    push_name(mut t.key, name)
+    t.key.push("=\"")
+}
+
+/// `None` when there are too many, or when the name is already of another kind.
+priv fn Table.series(mut t: Table, kind: Kind) -> Option<u64> {
+    if t.index.index_of_str_opt(t.key) is .Some(at) {
+        let i = t.index.values_view()[at]
+        return if t.families[t.list[i].family].kind == kind { .Some(i) } else { .None }
+    }
+    if t.list.len() >= MAX_SERIES {
+        t.dropped += 1
+        return .None
+    }
+    let name = t.key[..t.name_len]
+    let family: u64 = t.families.len()
+    for i in 0..t.families.len() { if t.families[i].name == name { family = i } }
+    if family == t.families.len() { t.families.push(Family { name: name.clone(), kind }) }
+    else if t.families[family].kind != kind {
+        t.dropped += 1
+        return .None
+    }
+    let i = t.list.len()
+    t.list.push(Series { family, labels: t.key[t.name_len + 1..].clone(), buckets: if kind == .Histogram { Vec.filled(ENDS.len, 0u64) } else { [] } })
+    t.index.insert(t.key.clone(), i)
+    .Some(i)
+}
+
+priv fn Series.observe(mut s: Series, ns: u64) {
+    s.count += 1
+    s.sum_ns += ns
+    for i in 0..ENDS.len {
+        if ns <= ENDS[i].0 {
+            s.buckets[i] += 1
+            return
+        }
+    }
+}
+
+priv fn Table.text(t: Table, prefix: str) -> str {
+    let out = ""
+    for f in 0..t.families.len() {
+        let name = t.families[f].name.clone()
+        let kind = t.families[f].kind
+        out.push("# TYPE $name ${match kind { .Counter => "counter", .Gauge => "gauge", .Histogram => "histogram" }}\n")
+        for i in 0..t.list.len() {
+            if t.list[i].family != f { continue }
+            let l = t.list[i].labels.clone()
+            let braces = if l.len() > 0 { "{$l}" } else { "" }
+            match kind {
+                .Counter => out.push("${name}_total$braces ${t.list[i].count}\n"),
+                .Gauge => out.push("$name$braces ${t.list[i].value}\n"),
+                .Histogram => {
+                    let sum: u64 = 0
+                    let more = if l.len() > 0 { "$l," } else { "" }
+                    for b in 0..ENDS.len {
+                        sum += t.list[i].buckets[b]
+                        out.push("${name}_bucket{${more}le=\"${ENDS[b].1}\"} $sum\n")
+                    }
+                    out.push("${name}_bucket{${more}le=\"+Inf\"} ${t.list[i].count}\n")
+                    out.push("${name}_count$braces ${t.list[i].count}\n")
+                    out.push("${name}_sum$braces ${t.list[i].sum_ns.to_f64() / 1_000_000_000.0}\n")
+                }
+            }
+        }
+    }
+    let lost = ""
+    push_name(mut lost, prefix)
+    lost.push(if prefix.len() > 0 { "_meters_dropped" } else { "meters_dropped" })
+    out.push("# TYPE $lost counter\n${lost}_total ${t.dropped}\n# EOF\n")
+    out
+}
+
+priv fn push_name(mut out: str, name: str) {
+    let b: [u8] = name
+    for i in 0..b.len {
+        let c = b[i]
+        let fine = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= '0' && c <= '9' && i > 0
+        out.push(if fine { name[i..i + 1] } else { "_" })
+    }
+}

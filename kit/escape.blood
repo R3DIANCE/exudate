@@ -1,0 +1,26 @@
+/// Text for HTML.
+namespace exudate.kit
+
+/// `text` as it has to stand in HTML, between tags or inside a quoted attribute.
+///
+/// Not for script and style, and not for a URL somebody else chose: `javascript:` passes unchanged.
+pub fn escape_html(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + text.len() / 16)
+    push_escaped(mut out, text)
+    out
+}
+
+/// Like [[escape_html]], at the end of `out`.
+pub fn push_escaped(mut out: str, text: str) {
+    let b: [u8] = text
+    let from: u64 = 0
+    for i in 0..b.len {
+        // The five characters are all in this range, and few others are common.
+        if b[i] > '>' { continue }
+        let with = match b[i] { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&#39;", _ => continue }
+        out.push(text[from..i])
+        out.push(with)
+        from = i + 1
+    }
+    out.push(text[from..])
+}

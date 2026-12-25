@@ -107,7 +107,7 @@ test "a key that is still running gets 409" {
 }
 
 test "too many requests are held off, each client by itself" {
-    let cfg = exudate.LimitConfig { rate: ratelimit.Rate.per_minute(60), burst: 3, by: .Header("X-Who"), max_clients: 2 }
+    let cfg = exudate.LimitConfig { rate: exudate.kit.Rate.per_minute(60), burst: 3, by: .Header("X-Who"), max_clients: 2 }
     provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Limit(cfg.clone()) } {
         std.sys.Clock.TestControl.advance(std.time.seconds(1000))
         for _ in 0..3 { assert get("/notes", "X-Who: a\r\n").status == 200 }

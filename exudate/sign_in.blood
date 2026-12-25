@@ -105,7 +105,8 @@ pub layer Keys(move keys: exudate.kit.ApiKeys, move cfg: KeysConfig): http.App n
 }
 
 pub struct TokensConfig {
-    pub key: jwt.VerifyingKey,
+    /// Any of them may have signed a token.
+    pub keys: Vec<exudate.kit.TokenKey>,
     /// What `iss` and `aud` have to be. Empty does not check.
     pub issuer: str = "",
     pub audience: str = "",
@@ -116,12 +117,9 @@ pub struct TokensConfig {
     pub paths: Paths = Paths {},
 }
 
-/// The claims of a token that say what the caller may do. `scope` is one text with spaces between.
-@derive(std.Json)
-priv struct TokenRights { roles: Vec<str> = [], scope: str = "" }
-
-/// Signed tokens: JWT with HMAC-SHA-2 or Ed25519, whichever the key is for. RSA and P-256 are not
-/// there, because Blood's `jwt` package has only these.
+/// Signed tokens: JWT with HS256 or Ed25519, whichever your keys are for. A token needs `sub` and
+/// `exp`; its `roles` and `scope` become those of the [[Caller]]. RS256 and ES256 are not there,
+/// because `std.crypto` cannot check them.
 pub layer Tokens(move cfg: TokensConfig): http.App needs { http.App, Visit, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
@@ -139,17 +137,10 @@ pub layer Tokens(move cfg: TokensConfig): http.App needs { http.App, Visit, std.
 }
 
 priv fn token_caller(cfg: TokensConfig, token: str, now: u64) -> Option<Caller> {
-    let rules = jwt.Validation.new(cfg.key.algorithm(), now.to_i64())
-    rules.leeway = cfg.leeway
-    rules.require_sub = true
-    if cfg.issuer.len() > 0 { rules.issuer = .Some(cfg.issuer.clone()) }
-    if cfg.audience.len() > 0 { rules.audience = .Some(cfg.audience.clone()) }
-    let good = jwt.verify(token, cfg.key, rules) catch { _ => return .None }
-    // Claims of other shapes give no rights, but the token itself is fine.
-    let rights = std.json.decode<TokenRights>(good.payload_json) catch { _ => TokenRights {} }
-    let scopes: Vec<str> = []
-    for s in rights.scope.split(" ") { if s.len() > 0 { scopes.push(s.clone()) } }
-    .Some(Caller { id: good.claims.sub ?? "", roles: rights.roles.clone(), scopes: move scopes, claims: good.payload_json.clone() })
+    let rules = exudate.kit.TokenRules { issuer: cfg.issuer.clone(), audience: cfg.audience.clone(), leeway: cfg.leeway }
+    let good = exudate.kit.read_token(token, cfg.keys, rules, now)?
+    if good.subject.len() == 0 { return .None }
+    .Some(Caller { id: good.subject.clone(), roles: good.roles.clone(), scopes: good.scopes.clone(), claims: good.json.clone() })
 }
 
 pub struct RequireConfig {

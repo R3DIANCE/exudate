@@ -1,0 +1,181 @@
+/// Signed tokens for others to read: JSON Web Tokens.
+///
+/// Built on HMAC-SHA256 and Ed25519 of `std.crypto`, which has not been audited.
+namespace exudate.kit
+
+/// The key of one side, and with it the only algorithm it takes. What a token says about its algorithm
+/// is compared with it, never followed.
+pub enum TokenKey {
+    /// HS256: whoever can check a token can make one too.
+    priv Shared(std.crypto.HmacSha256),
+    /// EdDSA, to sign.
+    priv Private([u8; 32]),
+    /// EdDSA, only to check.
+    priv Public([u8; 32]),
+}
+
+/// For services that share a secret of at least 32 bytes.
+pub fn TokenKey.shared(secret: [u8]) -> TokenKey fails { WeakSecret } {
+    if secret.len < 32 { fail WeakSecret {} }
+    .Shared(std.crypto.HmacSha256.new(secret))
+}
+
+/// The Ed25519 key that signs, from 32 random bytes that only you know.
+pub fn TokenKey.private(seed: [u8; 32]) -> TokenKey { .Private(seed) }
+
+/// The Ed25519 key others check with. See [[TokenKey.public_bytes]].
+pub fn TokenKey.public(key: [u8; 32]) -> TokenKey { .Public(key) }
+
+/// What to give to those who check, or `None` for a shared secret.
+pub fn TokenKey.public_bytes(k: TokenKey) -> Option<[u8; 32]> {
+    match k { .Private(seed) => .Some(std.crypto.ed25519_public(seed)), .Public(p) => .Some(p), .Shared(_) => .None }
+}
+
+/// The claims every token has. Put your own into `more`.
+pub struct TokenClaims {
+    /// Who the token is about.
+    pub subject: str,
+    /// Unix seconds after which nobody takes it.
+    pub expires: u64,
+    pub issuer: str = "",
+    pub audience: str = "",
+    /// When it was made. 0 leaves it out.
+    pub issued: u64 = 0,
+    pub roles: Vec<str> = [],
+    /// Sent as one text with spaces between, as OAuth does.
+    pub scopes: Vec<str> = [],
+}
+
+/// A key that can only check was asked to sign.
+@derive(Eq, Show)
+pub struct CannotSign {}
+
+pub fn TokenKey.sign(k: TokenKey, claims: TokenClaims) -> str fails { CannotSign } {
+    let body = std.json.encode(WireClaims {
+        sub: some_text(claims.subject), exp: .Some(claims.expires.to_i64()), iss: some_text(claims.issuer),
+        aud: if claims.audience.len() > 0 { .Some(std.json.Value.Str { value: claims.audience.clone() }) } else { .None },
+        iat: if claims.issued > 0 { .Some(claims.issued.to_i64()) } else { .None },
+        roles: if claims.roles.len() > 0 { .Some(claims.roles.clone()) } else { .None },
+        scope: if claims.scopes.len() > 0 { .Some(std.text.join(claims.scopes, " ")) } else { .None },
+    })
+    k.sign_json(body)?
+}
+
+/// Signs claims you wrote yourself. `json` has to be an object with `exp`, or nobody will take
+/// the token.
+pub fn TokenKey.sign_json(k: TokenKey, json: str) -> str fails { CannotSign } {
+    let head = match k { .Shared(_) => "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", _ => "{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}" }
+    let out = "${std.enc.base64_str(head, .UrlNoPad)}.${std.enc.base64_str(json, .UrlNoPad)}"
+    let tag = match k {
+        .Shared(m) => {
+            let mac = m.fork()
+            mac.update(out)
+            std.enc.base64_str(mac.finish(), .UrlNoPad)
+        }
+        .Private(seed) => std.enc.base64_str(std.crypto.ed25519_sign_bytes(seed, out), .UrlNoPad),
+        .Public(_) => fail CannotSign {},
+    }
+    out.push(".")
+    out.push(tag)
+    out
+}
+
+/// What a token has to say besides being signed.
+pub struct TokenRules {
+    /// What `iss` and `aud` have to be. Empty does not look.
+    pub issuer: str = "",
+    pub audience: str = "",
+    /// Seconds a clock may be off.
+    pub leeway: u64 = 30,
+}
+
+/// A token that passed.
+pub struct Token {
+    /// Empty when the token does not say.
+    pub subject: str,
+    pub expires: u64,
+    pub roles: Vec<str>,
+    pub scopes: Vec<str>,
+    /// All claims, as JSON.
+    pub json: str,
+}
+
+@derive(std.Json)
+priv struct WireHead { alg: str, typ: Option<str> = .None, crit: Option<std.json.Value> = .None }
+
+@derive(std.Json)
+priv struct WireClaims {
+    @std.Json(omit_empty: true) sub: Option<str> = .None,
+    @std.Json(omit_empty: true) exp: Option<i64> = .None,
+    @std.Json(omit_empty: true) nbf: Option<i64> = .None,
+    @std.Json(omit_empty: true) iat: Option<i64> = .None,
+    @std.Json(omit_empty: true) iss: Option<str> = .None,
+    @std.Json(omit_empty: true) aud: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true) roles: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) scope: Option<str> = .None,
+}
+
+priv fn some_text(s: str) -> Option<str> { if s.len() > 0 { .Some(s.clone()) } else { .None } }
+
+/// Reads a token at the Unix second `now`, or returns `None`, without a reason, as nobody outside has
+/// to know it. A token without `exp` is refused, and so is one of more than 8 KB.
+///
+/// Any of `keys` may have signed it, so that a new one can come before the old one goes.
+pub fn read_token(text: str, keys: [TokenKey], rules: TokenRules, now: u64) -> Option<Token> {
+    if text.len() > 8_192 { return .None }
+    let first = std.text.find(text, ".") ?? 0
+    let second = std.text.find_from(text, ".", first + 1) ?? 0
+    if first == 0 || second == 0 { return .None }
+    // Longer than any signature here.
+    let sig: [u8; 96] = [0u8; 96]
+    if text.len() - second - 1 > 88 { return .None }
+    let n = std.enc.base64_decode_into(text[second + 1..], .UrlNoPad, mut sig) ?? 0
+    let named = decode_part<WireHead>(text[..first])?
+    if named.crit is .Some(_) { return .None }
+    let good = false
+    for i in 0..keys.len {
+        let ok = match keys[i] {
+            .Shared(m) => {
+                let mac = m.fork()
+                mac.update(text[..second])
+                named.alg == "HS256" && n == 32 && std.crypto.ct_eq(sig[..32], mac.finish())
+            }
+            .Private(seed) => named.alg == "EdDSA" && n == 64 && ed25519_ok(std.crypto.ed25519_public(seed), text[..second], sig[..64]),
+            .Public(p) => named.alg == "EdDSA" && n == 64 && ed25519_ok(p, text[..second], sig[..64]),
+        }
+        if ok { good = true }
+    }
+    if !good { return .None }
+
+    let c = decode_part<WireClaims>(text[first + 1..second])?
+    let expires = c.exp?
+    let subject = c.sub.clone() ?? ""
+    let at = now.to_i64()
+    let leeway = rules.leeway.to_i64()
+    if expires < 0 || at - leeway >= expires { return .None }
+    if c.nbf is .Some(from) && from > at + leeway { return .None }
+    if rules.issuer.len() > 0 && c.iss != .Some(rules.issuer.clone()) { return .None }
+    if rules.audience.len() > 0 && !meant_for(c.aud, rules.audience) { return .None }
+    let scopes: Vec<str> = []
+    for s in (c.scope.clone() ?? "").split(" ") { if s.len() > 0 { scopes.push(s.clone()) } }
+    let json = std.text.from_utf8_lossy(std.enc.base64_decode_vec(text[first + 1..second], .UrlNoPad) ?? [])
+    .Some(Token { subject, expires: expires.to_u64(), roles: c.roles.clone() ?? [], scopes: move scopes, json: move json })
+}
+
+priv fn ed25519_ok(key: [u8; 32], signed: [u8], sig: [u8]) -> bool { std.crypto.ed25519_verify_bytes(key, signed, sig) == .Valid }
+
+priv fn decode_part<T: std.Json>(text: str) -> Option<T> {
+    let raw = std.enc.base64_decode_vec(text, .UrlNoPad) catch { _ => return .None }
+    try { .Some(std.json.decode_bytes<T>(raw)?) } catch { _ => .None }
+}
+
+/// `aud` is one name or a list of them.
+priv fn meant_for(aud: Option<std.json.Value>, who: str) -> bool {
+    let .Some(v) = aud else { return false }
+    if v.as_str() is .Some(s) { return s == who }
+    let found = false
+    if v.is_array() {
+        for i in 0..v.len() { if (v.at(i) ?? std.json.Value.Null).as_str() is .Some(s) && s == who { found = true } }
+    }
+    found
+}

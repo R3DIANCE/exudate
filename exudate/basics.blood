@@ -171,18 +171,14 @@ pub struct AddressRules {
     pub paths: Paths = Paths {},
 }
 
-/// A network that cannot be read.
-@derive(Eq, Show)
-pub struct BadNetwork { pub text: str }
-
 /// Lets requests in by the address of the client. Without an address nobody gets in.
-pub layer Addresses(move cfg: AddressRules): http.App needs { http.App } fails { BadNetwork } {
-    let table: trie.IpTable<bool> = address_table(cfg)?
+pub layer Addresses(move cfg: AddressRules): http.App needs { http.App } fails { exudate.kit.BadNetwork } {
+    let table: exudate.kit.Networks = address_table(cfg)?
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         if cfg.paths.cover(req.path()) {
             let ok = match cfg.address.of(req) {
-                .Some(text) => address_ok(table, cfg.allow.len() == 0, text),
+                .Some(text) => table.allows(text),
                 .None => false,
             }
             if !ok { return problem(403, "This address may not use the server.") }
@@ -191,22 +187,7 @@ pub layer Addresses(move cfg: AddressRules): http.App needs { http.App } fails {
     }
 }
 
-priv fn address_table(cfg: AddressRules) -> trie.IpTable<bool> fails { BadNetwork } {
-    let t = trie.IpTable.new<bool>()
-    for n in cfg.allow { t.insert(network(n)?, true) }
-    for n in cfg.deny { t.insert(network(n)?, false) }
-    t
-}
-
-priv fn network(text: str) -> trie.IpNet fails { BadNetwork } {
-    let whole = if text.contains("/") { text.clone() } else if text.contains(":") { "$text/128" } else { "$text/32" }
-    trie.IpNet.parse(whole) catch { _ => fail BadNetwork { text: text.clone() } }
-}
-
-priv fn address_ok(t: trie.IpTable<bool>, open: bool, text: str) -> bool {
-    let ip = std.sys.IpAddr.parse(text) catch { _ => return false }
-    match t.longest_prefix_view(ip) { .Some(ok) => ok.to_owned(), .None => open }
-}
+priv fn address_table(cfg: AddressRules) -> exudate.kit.Networks fails { exudate.kit.BadNetwork } { exudate.kit.Networks.new(cfg.allow, cfg.deny)? }
 
 /// Picks the language of each request from `Accept-Language`, or from a cookie the reader set. See
 /// `exudate.kit.Messages` for the texts.

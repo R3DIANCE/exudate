@@ -40,15 +40,6 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
-      name: "jwt"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:20f4a9bbacb371fa953800b96aac11a8718753ce8a93409e9305e1ffbbacdd7b"
-      path: "pkg/jwt"
-    }
-    LockedDep {
       name: "log"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -60,24 +51,16 @@ Lock {
       caps: [.Clock, .Env, .Fs, .Stdio]
     }
     LockedDep {
-      name: "metrics"
+      name: "log.otlp"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
       ref: "refs/tags/v0.0.23"
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:10a32afa576cdccde2dcfec7d8d0c7a07238d8f023c373e51098518d934a0fc3"
-      path: "pkg/metrics"
-    }
-    LockedDep {
-      name: "otel"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:22907d654c1bbe7feacf0481d272299d733ab645f31474da40d1036ad7975f33"
-      path: "pkg/otel"
-      deps: ["http", "proto"]
-      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+      hash: "blake3:8c204a3db41d505848149c83de5f23c83ae7669414fdee2dd7c61bbd77bf4c77"
+      path: "pkg/log/otlp"
+      deps: ["http", "log", "proto", "schedule"]
+      test_only: true
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
       name: "proto"
@@ -86,6 +69,7 @@ Lock {
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
       hash: "blake3:75e353b4abdea7d07a6e31f3a68a5e200dc00ddc66ec3d79c2533a11a37a6069"
       path: "pkg/proto"
+      test_only: true
     }
     LockedDep {
       name: "ratelimit"
@@ -146,15 +130,6 @@ Lock {
       path: "pkg/tls/io"
       deps: ["tls"]
       caps: [.Fs, .Net]
-    }
-    LockedDep {
-      name: "trie"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:52028567cbff16ef2eb3d51fc7be35606d03891d2dc80eb2a59c9a5ecbf1d5c5"
-      path: "pkg/trie"
     }
   ]
 }

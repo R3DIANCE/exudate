@@ -75,24 +75,21 @@ pub layer Session.Live: Session {
     fn swap(move state: SessionState) -> SessionState { now.with { mut s => std.mem.replace(mut s, move state) } }
 }
 
-/// Sessions in memory, at most `room` of them: beyond that the one unused for longest is dropped.
+/// Sessions in memory, at most `room` of them. When it is full, one goes that was not used lately.
 /// They are gone when the process ends, and other processes do not see them.
-pub layer MemorySessions(room: u64): exudate.kit.SessionStore fails { cache.Error } {
-    let kept: std.sync.Mutex<cache.Cache<str, exudate.kit.SessionRecord>> = session_cache(room)?
+pub layer MemorySessions(room: u64): exudate.kit.SessionStore needs { std.sys.Random } fails { std.os.Errno } {
+    let kept: std.sync.Mutex<exudate.kit.Cache<exudate.kit.SessionRecord>> = session_cache(room)?
     fn load(key: str, now: u64) -> Option<exudate.kit.SessionRecord> fails { exudate.kit.StoreFailed } {
-        kept.with { mut c => c.get_at(key, now * 1_000_000_000) }
+        kept.with { mut c => c.get(key, now) }
     }
     fn save(key: str, move record: exudate.kit.SessionRecord, expires: u64, now: u64) fails { exudate.kit.StoreFailed } {
-        let left = if expires > now { expires - now } else { 0 }
-        kept.with { mut c =>
-            let _ = if left == 0 { c.remove(key) } else { c.put_with_ttl(key.clone(), move record, left * 1_000_000_000, now * 1_000_000_000) }
-        }
+        kept.with { mut c => { let _ = if expires > now { c.put(key, move record, expires) } else { c.remove(key) } } }
     }
     fn drop(key: str) fails { exudate.kit.StoreFailed } { kept.with { mut c => { let _ = c.remove(key) } } }
 }
 
-priv fn session_cache(room: u64) -> std.sync.Mutex<cache.Cache<str, exudate.kit.SessionRecord>> fails { cache.Error } {
-    std.sync.Mutex.new<cache.Cache<str, exudate.kit.SessionRecord>>(cache.Cache.new<str, exudate.kit.SessionRecord>(cache.Config { max_entries: room })?)
+priv fn session_cache(room: u64) -> std.sync.Mutex<exudate.kit.Cache<exudate.kit.SessionRecord>> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sync.Mutex.new<exudate.kit.Cache<exudate.kit.SessionRecord>>(exudate.kit.Cache.new<exudate.kit.SessionRecord>(room, std.crypto.SipKey.random()?))
 }
 
 pub struct SessionsConfig {

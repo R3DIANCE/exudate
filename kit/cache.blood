@@ -1,0 +1,144 @@
+/// A bounded cache in memory.
+namespace exudate.kit
+
+/// No slot.
+priv const NONE: u32 = 0xffff_ffff
+
+priv struct CacheSlot<V> {
+    key: str,
+    value: Option<V>,
+    until: u64,
+    weight: u64,
+    /// Asked for since the hand came by.
+    seen: bool,
+    newer: u32,
+    older: u32,
+}
+
+/// Values by name, up to a total weight. Each has a time after which it is gone.
+///
+/// When it is full, SIEVE picks what has to go: a hand walks from old to new, and drops the first
+/// value nobody asked for since it last came by. A hit only sets a mark, and a flood of names asked
+/// for once does not push out what is in use.
+///
+/// Names are hashed with a secret key, so that clients who choose them cannot slow it down.
+pub struct Cache<V> {
+    priv index: std.SecureMap<str, u32>,
+    priv slots: Vec<CacheSlot<V>>,
+    priv free: Vec<u32>,
+    priv newest: u32,
+    priv oldest: u32,
+    priv hand: u32,
+    priv weight: u64,
+    priv room: u64,
+}
+
+/// `room` is the most weight kept. Count entries by giving each a weight of 1, or bytes by giving
+/// their size. Get `key` from `std.crypto.SipKey.random()`.
+pub fn Cache.new<V>(room: u64, key: std.crypto.SipKey) -> Cache<V> {
+    Cache { index: std.SecureMap.with_key<str, u32>(key), slots: [], free: [], newest: NONE, oldest: NONE, hand: NONE, weight: 0, room }
+}
+
+pub fn Cache.len<V>(c: Cache<V>) -> u64 { c.index.len() }
+
+/// The weight of everything in it.
+pub fn Cache.weight<V>(c: Cache<V>) -> u64 { c.weight }
+
+/// The value of `key`, unless its time is over. `now` is in the unit of the `until` it was put with.
+pub fn Cache.get<V: Clone>(mut c: Cache<V>, key: str, now: u64) -> Option<V> {
+    let i = c.find(key, now)?
+    c.slots[i].value.clone()
+}
+
+/// Like [[Cache.get]], but gives the value to `f` instead of copying it.
+pub fn Cache.read<V, R>(mut c: Cache<V>, key: str, now: u64, f: |V| -> R) -> Option<R> {
+    let i = c.find(key, now)?
+    match c.slots[i].value { .Some(v) => .Some(f(v)), .None => .None }
+}
+
+priv fn Cache.find<V>(mut c: Cache<V>, key: str, now: u64) -> Option<u64> {
+    let at = c.index.index_of_str_opt(key)?
+    let i = c.index.values_view()[at].to_u64()
+    if c.slots[i].until <= now {
+        c.remove(key)
+        return .None
+    }
+    c.slots[i].seen = true
+    .Some(i)
+}
+
+/// Keeps `value` until `until`. Returns `false` for one that is heavier than the whole room; an
+/// older value of `key` is gone then too.
+pub fn Cache.put<V>(mut c: Cache<V>, key: str, move value: V, until: u64, weight: u64 = 1) -> bool {
+    c.remove(key)
+    if weight > c.room { return false }
+    while c.weight > c.room - weight { if !c.drop_one() { return false } }
+    let slot = CacheSlot<V> { key: key.clone(), value: .Some(move value), until, weight, seen: false, newer: NONE, older: c.newest }
+    let i: u32 = 0
+    if c.free.len() > 0 {
+        i = c.free[c.free.len() - 1]
+        c.free.truncate(c.free.len() - 1)
+        c.slots[i.to_u64()] = move slot
+    } else {
+        if c.slots.len() >= NONE.to_u64() { return false }
+        i = c.slots.len().to_u32()
+        c.slots.push(move slot)
+    }
+    if c.newest == NONE { c.oldest = i } else { c.slots[c.newest.to_u64()].newer = i }
+    c.newest = i
+    c.weight += weight
+    c.index.insert(key.clone(), i)
+    true
+}
+
+/// Whether there was one.
+pub fn Cache.remove<V>(mut c: Cache<V>, key: str) -> bool {
+    let .Some(i) = c.unlink(key) else { return false }
+    c.slots[i].value = .None
+    true
+}
+
+/// Removes a value and gives it back, even when its time is over.
+pub fn Cache.take<V: std.Storable>(mut c: Cache<V>, key: str) -> Option<V> {
+    let i = c.unlink(key)?
+    std.mem.replace(mut c.slots[i].value, .None)
+}
+
+/// Frees the slot of `key` and returns it, with the value still inside.
+priv fn Cache.unlink<V>(mut c: Cache<V>, key: str) -> Option<u64> {
+    let i = c.index.remove(key)?
+    let at = i.to_u64()
+    let newer = c.slots[at].newer
+    let older = c.slots[at].older
+    if newer == NONE { c.newest = older } else { c.slots[newer.to_u64()].older = older }
+    if older == NONE { c.oldest = newer } else { c.slots[older.to_u64()].newer = newer }
+    if c.hand == i { c.hand = newer }
+    c.weight -= c.slots[at].weight
+    c.slots[at].key = ""
+    c.free.push(i)
+    .Some(at)
+}
+
+pub fn Cache.clear<V>(mut c: Cache<V>) {
+    c.index.clear()
+    c.slots.clear()
+    c.free.clear()
+    c.newest = NONE
+    c.oldest = NONE
+    c.hand = NONE
+    c.weight = 0
+}
+
+priv fn Cache.drop_one<V>(mut c: Cache<V>) -> bool {
+    if c.oldest == NONE { return false }
+    let i = if c.hand == NONE { c.oldest } else { c.hand }
+    // Each step clears a mark, so this ends after one round.
+    while c.slots[i.to_u64()].seen {
+        c.slots[i.to_u64()].seen = false
+        let next = c.slots[i.to_u64()].newer
+        i = if next == NONE { c.oldest } else { next }
+    }
+    c.hand = i
+    let key = c.slots[i.to_u64()].key.clone()
+    c.remove(key)
+}

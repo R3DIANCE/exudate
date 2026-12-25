@@ -1,0 +1,164 @@
+namespace exudate_kit_bounded_tests
+
+priv fn sip() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+test "a cache keeps its weight and its time" {
+    let c = exudate.kit.Cache.new<str>(10, sip())
+    assert c.put("a", "one", 100, 4)
+    assert c.put("b", "two", 50, 4)
+    assert c.get("a", 0) == .Some("one")
+    assert c.read("b", 49, { v => v.len() }) == .Some(3u64)
+    assert c.get("b", 50) is .None
+    assert c.len() == 1 && c.weight() == 4
+    // Another value for the same name.
+    assert c.put("a", "three", 100, 5) && c.weight() == 5
+    // Too heavy for the whole cache, so nothing else goes, but the old value does.
+    assert !c.put("a", "x", 100, 11)
+    assert c.get("a", 0) is .None && c.weight() == 0
+    assert c.put("n", "", 100, 10)
+    assert c.remove("n") && !c.remove("n")
+    c.clear()
+    assert c.len() == 0 && c.put("again", "", 9)
+}
+
+test "what is asked for outlives a flood of names nobody asks for twice" {
+    let c = exudate.kit.Cache.new<u64>(100, sip())
+    for i in 0..50u64 { let _ = c.put("hot$i", i, 1000) }
+    for i in 0..5_000u64 {
+        let _ = c.get("hot${i % 50}", 0)
+        let _ = c.put("flood$i", i, 1000)
+        assert c.len() <= 100
+    }
+    for i in 0..50u64 { assert c.get("hot$i", 0) == .Some(i) }
+}
+
+test "a cache agrees with a plain map under random use" {
+    let c = exudate.kit.Cache.new<u64>(40, sip())
+    let all: Map<str, (u64, u64)> = Map.new<str, (u64, u64)>()
+    let rng = std.rand.seeded(5)
+    let found: u64 = 0
+    for now in 0..20_000u64 {
+        let key = "k${rng.below(80)}"
+        match rng.below(8) {
+            0 => {
+                let _ = c.remove(key)
+                let _ = all.remove(key)
+            }
+            1 | 2 | 3 => {
+                let weight = 1 + rng.below(5)
+                assert c.put(key, now, now + 200, weight)
+                all.insert(key.clone(), (now, now + 200))
+            }
+            _ => {
+                // It may have forgotten a value, but never has a wrong or an old one.
+                if c.get(key, now) is .Some(v) {
+                    let want = all.get_cloned(key) ?? (0u64, 0u64)
+                    assert v == want.0 && now < want.1
+                    found += 1
+                }
+            }
+        }
+        assert c.weight() <= 40 && c.len() <= 40
+    }
+    assert found > 1_000
+}
+
+test "a warm cache hit does not allocate" {
+    let c = exudate.kit.Cache.new<u64>(1000, sip())
+    for i in 0..1000u64 { let _ = c.put("name$i", i, 1000) }
+    let before = std.perf.heap_allocs()
+    let sum: u64 = 0
+    for _ in 0..1000u64 { sum += c.get("name7", 1) ?? 0 }
+    assert sum == 7000 && std.perf.heap_allocs() == before
+}
+
+test "a limiter gives tries back evenly" {
+    let l = exudate.kit.Limiter.new(exudate.kit.Rate.per_minute(60), 3, 100, sip())?
+    let s: u64 = 1_000_000_000
+    for _ in 0..3u64 { assert l.take("a", 5 * s) is .None }
+    assert l.take("a", 5 * s) == .Some(s)
+    assert l.take("a", 5 * s + s / 2) == .Some(s / 2)
+    assert l.take("b", 5 * s) is .None
+    assert l.take("a", 6 * s) is .None
+    assert l.take("a", 6 * s) is .Some(_)
+    // A long pause gives the burst back, and no more.
+    for _ in 0..3u64 { assert l.take("a", 900 * s) is .None }
+    assert l.take("a", 900 * s) is .Some(_)
+    // A clock that goes back opens nothing.
+    assert l.take("a", 1 * s) is .Some(_)
+}
+
+test "no second lets more through than rate and burst" {
+    let l = exudate.kit.Limiter.new(exudate.kit.Rate.per_second(10), 5, 100, sip())?
+    let passed: Vec<u64> = []
+    let rng = std.rand.seeded(3)
+    let now: u64 = 0
+    for _ in 0..20_000u64 {
+        now += rng.below(40_000_000)
+        if l.take("x", now) is .None { passed.push(now) }
+    }
+    for i in 15..passed.len() { assert passed[i] - passed[i - 15] >= 1_000_000_000 }
+    assert passed.len() > 3_000
+}
+
+test "made-up names share one count when the limiter is full" {
+    let l = exudate.kit.Limiter.new(exudate.kit.Rate.per_minute(60), 2, 10, sip())?
+    let through: u64 = 0
+    for i in 0..1000u64 { if l.take("n$i", 1000) is .None { through += 1 } }
+    assert l.len() == 10 && through == 12
+    // Later the idle ones make room.
+    assert l.take("late", 10_000_000_000) is .None
+    assert l.len() == 1
+}
+
+priv fn ok(r: exudate.kit.Rate, burst: u64, max: u64) -> bool { (try exudate.kit.Limiter.new(r, burst, max, sip())).is_ok() }
+
+test "limits that make no sense are refused" {
+    assert ok(exudate.kit.Rate.per_hour(1), 1, 1)
+    assert !ok(exudate.kit.Rate.per_hour(0), 1, 1)
+    assert !ok(exudate.kit.Rate.per_hour(1), 0, 1)
+    assert !ok(exudate.kit.Rate.per_hour(1), 1, 0)
+    assert !ok(exudate.kit.Rate.per_hour(1), 0xffff_ffff_ffff_ffff, 1)
+    assert !ok(exudate.kit.Rate { count: 5, nanos: 1 }, 1, 1)
+}
+
+test "the smallest network decides" {
+    let n = exudate.kit.Networks.new(["10.0.0.0/8", "2001:db8::/32", "192.168.1.7"], ["10.1.0.0/16", "2001:db8:0:0:ff00::/72"])?
+    let cases = [
+        ("10.2.3.4", true), ("10.1.2.3", false), ("11.0.0.1", false), ("192.168.1.7", true), ("192.168.1.8", false),
+        ("::ffff:10.2.3.4", true), ("::ffff:10.1.2.3", false), ("2001:db8::5", true), ("2001:db8::ff00:0:0:1", false), ("2001:db9::", false),
+        ("", false), ("10.2.3", false), ("10.2.3.4 ", false), ("10.2.3.4:80", false), ("[2001:db8::5]", false),
+    ]
+    for c in cases { assert n.allows(c.0) == c.1 }
+    let open = exudate.kit.Networks.new([], ["0.0.0.0/0"])?
+    assert !open.allows("1.2.3.4") && open.allows("::1")
+    let both = exudate.kit.Networks.new(["1.2.3.4"], ["1.2.3.4"])?
+    assert !both.allows("1.2.3.4")
+}
+
+test "networks that are mistakes are refused" {
+    for text in ["", "/", "10.0.0.0/33", "10.0.0.0/-1", "10.0.0.0/+8", "10.0.0.0/08", "10.0.0.0/", "10.1.2.3/8", "2001:db8::/129", "x/8", "10.0.0.0/8/8"] {
+        assert !(try exudate.kit.Networks.new([text.clone()], [])).is_ok()
+    }
+}
+
+test "text cannot leave its place in a page" {
+    assert exudate.kit.escape_html("plain text, no work") == "plain text, no work"
+    assert exudate.kit.escape_html("<b a=\"1\" c='2'>&amp;") == "&lt;b a=&quot;1&quot; c=&#39;2&#39;&gt;&amp;amp;"
+    assert exudate.kit.escape_html("") == ""
+    assert exudate.kit.escape_html("Grüße <3") == "Grüße &lt;3"
+    let out = "x"
+    exudate.kit.push_escaped(mut out, "<>")
+    assert out == "x&lt;&gt;"
+}
+
+test "escaping equals five replacements for random text" {
+    let rng = std.rand.seeded(11)
+    let parts = ["<", ">", "&", "\"", "'", "a", "é", " ", "日", ";"]
+    for _ in 0..500u64 {
+        let text = ""
+        for _ in 0..rng.below(30) { text.push(parts[rng.below(10)]) }
+        let want = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+        assert exudate.kit.escape_html(text) == want
+    }
+}

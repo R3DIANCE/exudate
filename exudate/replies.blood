@@ -84,21 +84,23 @@ pub service ReplyCache {
     fn forget_all()
 }
 
-pub layer ReplyCache.Memory(bytes: u64): ReplyCache fails { cache.Error } {
-    let kept: std.sync.Mutex<cache.Cache<str, KeptReplies>> = reply_cache(bytes)?
+/// At most `bytes` of replies. When it is full, some go that nobody asked for lately.
+pub layer ReplyCache.Memory(bytes: u64): ReplyCache needs { std.sys.Random } fails { std.os.Errno } {
+    let kept: std.sync.Mutex<exudate.kit.Cache<KeptReplies>> = reply_cache(bytes)?
     fn get(target: str, variant: str, now_ns: u64) -> Option<http.Response> {
         kept.with { mut c =>
-            match c.with_get_mut_at(target, now_ns, { mut k => k.find(variant, now_ns) }) { .Some(r) => r, .None => .None }
+            match c.read(target, now_ns, { k => k.find(variant, now_ns) }) { .Some(r) => r, .None => .None }
         }
     }
     fn put(target: str, variant: str, move reply: http.Response, ttl_ns: u64, now_ns: u64) {
         kept.with { mut c =>
-            let all = c.remove(target) ?? KeptReplies {}
+            let all = c.take(target) ?? KeptReplies {}
             all.replies.retain({ k => k.variant != variant && k.until > now_ns })
             if all.replies.len() >= 8 { let _ = all.replies.try_remove(0) }
             all.replies.push(KeptReply { variant: variant.clone(), until: now_ns + ttl_ns, reply: move reply })
-            let weight = target.len() + all.weight()
-            let _ = c.put_weighted_at(target.clone(), move all, weight, now_ns)
+            let weight = 2 * target.len() + all.weight()
+            let until = all.until()
+            let _ = c.put(target, move all, until, weight)
         }
     }
     fn forget(target: str) { kept.with { mut c => { let _ = c.remove(target) } } }
@@ -121,9 +123,14 @@ priv fn KeptReplies.weight(k: KeptReplies) -> u64 {
     n
 }
 
-priv fn reply_cache(bytes: u64) -> std.sync.Mutex<cache.Cache<str, KeptReplies>> fails { cache.Error } {
-    let c = cache.Cache.new<str, KeptReplies>(cache.Config { max_weight: bytes, policy: .TinyLfu })?
-    std.sync.Mutex.new<cache.Cache<str, KeptReplies>>(move c)
+priv fn KeptReplies.until(k: KeptReplies) -> u64 {
+    let t: u64 = 0
+    for i in 0..k.replies.len() { t = std.num.max(t, k.replies[i].until) }
+    t
+}
+
+priv fn reply_cache(bytes: u64) -> std.sync.Mutex<exudate.kit.Cache<KeptReplies>> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sync.Mutex.new<exudate.kit.Cache<KeptReplies>>(exudate.kit.Cache.new<KeptReplies>(bytes, std.crypto.SipKey.random()?))
 }
 
 pub struct CachedConfig {

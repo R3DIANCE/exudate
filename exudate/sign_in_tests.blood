@@ -52,17 +52,17 @@ test "API keys carry an owner and scopes, and expire" {
     }
 }
 
-@derive(std.Json)
-struct MyClaims { sub: str, exp: i64, roles: Vec<str>, scope: str, iss: str }
+priv fn ada(issuer: str) -> exudate.kit.TokenClaims {
+    exudate.kit.TokenClaims { subject: "ada", expires: 2000, issuer: issuer.clone(), roles: ["admin"], scopes: ["a.read", "b"] }
+}
 
 test "signed tokens say who and what" {
-    let secret = "0123456789abcdef0123456789abcdef"
-    let sign = jwt.SigningKey.hs256(secret)?
-    let other = jwt.SigningKey.hs256("another secret, just as long as it")?
-    let good = jwt.sign_typed(jwt.Header.new(.HS256), MyClaims { sub: "ada", exp: 2000, roles: ["admin"], scope: "a.read b", iss: "me" }, sign)?
-    let forged = jwt.sign_typed(jwt.Header.new(.HS256), MyClaims { sub: "ada", exp: 2000, roles: ["admin"], scope: "", iss: "me" }, other)?
-    let foreign = jwt.sign_typed(jwt.Header.new(.HS256), MyClaims { sub: "ada", exp: 2000, roles: ["admin"], scope: "", iss: "you" }, sign)?
-    let cfg = exudate.TokensConfig { key: jwt.VerifyingKey.hs256(secret)?, issuer: "me", cookie: "token" }
+    let key = exudate.kit.TokenKey.shared("0123456789abcdef0123456789abcdef")?
+    let good = key.sign(ada("me"))?
+    let forged = exudate.kit.TokenKey.shared("another secret, just as long as it")?.sign(ada("me"))?
+    let foreign = key.sign(ada("you"))?
+    let nobody = key.sign_json("{\"exp\":2000,\"iss\":\"me\"}")?
+    let cfg = exudate.TokensConfig { keys: [key.clone()], issuer: "me", cookie: "token" }
     let rule = exudate.RequireConfig { paths: exudate.Paths { only: ["/admin"] }, roles: ["editor", "admin"], scopes: ["b"] }
     provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Require(rule.clone()), exudate.Tokens(move cfg) } {
         std.sys.Clock.TestControl.advance(std.time.seconds(1000))
@@ -70,6 +70,7 @@ test "signed tokens say who and what" {
         assert get("/admin/who", "Cookie: token=$good\r\n").status == 200
         assert get("/admin/who", "Authorization: Bearer $forged\r\n").status == 401
         assert get("/admin/who", "Authorization: Bearer $foreign\r\n").status == 401
+        assert get("/admin/who", "Authorization: Bearer $nobody\r\n").status == 401
         assert get("/admin/who", "Authorization: Bearer ${good}x\r\n").status == 401
         assert get("/admin/who", "Authorization: Bearer a.b\r\n").status == 401
         // The well known trick of a token that asks not to be checked.

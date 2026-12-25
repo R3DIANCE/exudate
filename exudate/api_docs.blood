@@ -145,38 +145,35 @@ priv fn plain_path(path: str) -> str { path.replace("...}", "}") }
 priv fn quoted(s: str) -> str { std.json.encode(s) }
 
 priv fn docs_page(cfg: ApiDocsConfig) -> str {
-    let b = html.Buffer.new()
-    b.doctype()
-    b.open("html", [("lang", "en")])
-    b.open("head", [])
-    b.void_element("meta", [("charset", "utf-8")])
-    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
-    b.element("title", [], cfg.title)
-    b.close("head")
-    b.open("body", [])
-    b.element("h1", [], "${cfg.title} ${cfg.version}")
-    if cfg.summary.len() > 0 { b.element("p", [], cfg.summary) }
-    b.open("p", [])
-    b.element("a", [("href", cfg.json.clone())], "OpenAPI document")
-    b.close("p")
+    let out = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    push_tag(mut out, "title", cfg.title)
+    out.push("</head><body>")
+    push_tag(mut out, "h1", "${cfg.title} ${cfg.version}")
+    if cfg.summary.len() > 0 { push_tag(mut out, "p", cfg.summary) }
+    out.push("<p><a href=\"${exudate.kit.escape_html(cfg.json)}\">OpenAPI document</a></p>")
     for c in cfg.contracts {
-        b.element("h2", [], c.name)
-        if c.summary.len() > 0 { b.element("p", [], c.summary) }
+        push_tag(mut out, "h2", c.name)
+        if c.summary.len() > 0 { push_tag(mut out, "p", c.summary) }
         for e in c.endpoints {
-            b.open("h3", [])
-            b.element("code", [], "${http.method_name(e.method)} ${e.path}")
-            b.close("h3")
-            if e.summary.len() > 0 { b.element("p", [], e.summary) }
-            b.open("ul", [])
-            for p in e.params { b.element("li", [], "${p.wire_name}: ${p.type_name}${if p.required { "" } else { ", optional" }}") }
-            b.element("li", [], "${e.status} ${e.response_type}")
-            for x in e.errors { b.element("li", [], "fails with $x") }
-            b.close("ul")
+            out.push("<h3>")
+            push_tag(mut out, "code", "${http.method_name(e.method)} ${e.path}")
+            out.push("</h3>")
+            if e.summary.len() > 0 { push_tag(mut out, "p", e.summary) }
+            out.push("<ul>")
+            for p in e.params { push_tag(mut out, "li", "${p.wire_name}: ${p.type_name}${if p.required { "" } else { ", optional" }}") }
+            push_tag(mut out, "li", "${e.status} ${e.response_type}")
+            for x in e.errors { push_tag(mut out, "li", "fails with $x") }
+            out.push("</ul>")
         }
     }
-    b.close("body")
-    b.close("html")
-    b.to_str()
+    out.push("</body></html>")
+    out
+}
+
+priv fn push_tag(mut out: str, tag: str, text: str) {
+    out.push("<$tag>")
+    exudate.kit.push_escaped(mut out, text)
+    out.push("</$tag>")
 }
 
 priv fn docs_text(cfg: ApiDocsConfig) -> str {

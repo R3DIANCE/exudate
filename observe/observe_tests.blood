@@ -8,10 +8,10 @@ service Api {
     fn broken() -> str fails { std.sys.IoError }
 }
 
-layer ApiLive: Api needs { exudate.observe.Spans } {
+layer ApiLive: Api needs { exudate.observe.Trace } {
     fn user(id: u64) -> str fails { std.NotFound } {
         if id == 0 { fail std.NotFound {} }
-        exudate.observe.Spans.current().trace_id.to_hex()
+        exudate.observe.traceparent()
     }
     fn broken() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }
@@ -22,7 +22,7 @@ test "every request is logged, without its query" {
     let keys = exudate.kit.ApiKeys.new()
     keys.add(exudate.kit.ApiKeys.hash("k"), exudate.kit.KeyInfo { owner: "robot" })
     provide {
-        std.sys.Host, std.Log.Null, log.Ring(ring), exudate.Visit.Live, exudate.observe.Spans.Live("t"), ApiLive, Api.Http.App,
+        std.sys.Host, std.Log.Null, log.Ring(ring), exudate.Visit.Live, exudate.observe.Trace.Live, ApiLive, Api.Http.App,
         exudate.Keys(keys.clone(), exudate.KeysConfig {}), exudate.observe.AccessLog(exudate.observe.AccessLogConfig {}), exudate.Requests(exudate.RequestsConfig {}),
     } {
         let r = http.call(.Get, "/users/7?token=secret", "X-Api-Key: k\r\n")
@@ -40,7 +40,7 @@ test "every request is logged, without its query" {
 
 test "requests are counted by route" {
     provide {
-        std.sys.Host, exudate.observe.Spans.Live("t"), ApiLive, Api.Http.App,
+        std.sys.Host, exudate.observe.Trace.Live, ApiLive, Api.Http.App,
         exudate.observe.Meters.Live("app"), exudate.observe.Measured(exudate.observe.MeasuredConfig { token: "t0k" }),
     } {
         for i in 0..5u64 { let _ = http.call(.Get, "/users/$i") }
@@ -55,21 +55,94 @@ test "requests are counted by route" {
     }
 }
 
+test "numbers of your own are written in the OpenMetrics format" {
+    provide { exudate.observe.Meters.Live("my app") } {
+        exudate.observe.Meters.count("mails sent", [("kind", "a \"b\"\\\n")], 2)
+        exudate.observe.Meters.count("mails sent", [("kind", "a \"b\"\\\n")], 3)
+        exudate.observe.Meters.gauge("queue", [], 1.5)
+        exudate.observe.Meters.gauge("queue", [], 2.5)
+        for ns in [1_000_000u64, 5_000_000, 5_000_001, 20_000_000_000] { exudate.observe.Meters.time("job_seconds", [("job", "x")], ns) }
+        // The same name for something else is dropped, not mixed up.
+        exudate.observe.Meters.count("queue", [("a", "b")], 1)
+        let text = exudate.observe.Meters.text()
+        assert text.starts_with("# TYPE my_app_mails_sent counter\nmy_app_mails_sent_total{kind=\"a \\\"b\\\"\\\\\\n\"} 5\n")
+        assert text.contains("# TYPE my_app_queue gauge\nmy_app_queue 2.5\n")
+        assert text.contains("my_app_job_seconds_bucket{job=\"x\",le=\"0.005\"} 2\n")
+        assert text.contains("my_app_job_seconds_bucket{job=\"x\",le=\"0.01\"} 3\n")
+        assert text.contains("my_app_job_seconds_bucket{job=\"x\",le=\"10.0\"} 3\n")
+        assert text.contains("my_app_job_seconds_bucket{job=\"x\",le=\"+Inf\"} 4\n")
+        assert text.contains("my_app_job_seconds_count{job=\"x\"} 4\n")
+        assert text.ends_with("my_app_meters_dropped_total 1\n# EOF\n")
+    }
+}
+
+test "labels without end do not fill the memory, and known ones cost no allocation" {
+    provide { exudate.observe.Meters.Live("") } {
+        for i in 0..10_500u64 { exudate.observe.Meters.count("c", [("id", "$i")], 1) }
+        assert exudate.observe.Meters.text().contains("meters_dropped_total 500\n")
+        exudate.observe.Meters.count("c", [("id", "7")], 1)
+        let before = std.perf.heap_allocs()
+        for _ in 0..100u64 { exudate.observe.Meters.count("c", [("id", "7")], 1) }
+        assert std.perf.heap_allocs() == before
+        assert exudate.observe.Meters.text().contains("c_total{id=\"7\"} 102\n")
+    }
+}
+
 test "a request continues the trace of its caller" {
-    provide { std.sys.Host, exudate.observe.Spans.Live("shop"), ApiLive, Api.Http.App, exudate.observe.Traced(otel.TracerConfig {}) } {
+    let ring = log.Ring.Buffer.new(16)
+    defer ring.close()
+    provide { std.sys.Host, std.Log.Null, log.Ring(ring), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig {}) } {
         let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
         let r = http.call(.Get, "/users/7", "traceparent: 00-$trace-00f067aa0ba902b7-01\r\n")
-        assert std.text.from_utf8_lossy(r.body.as_bytes()) == trace
+        let passed_on = std.log.parse_traceparent(std.text.from_utf8_lossy(r.body.as_bytes()))
+        let all = ring.drain()
+        assert all.len() == 2
+        assert all[0].kind == .SpanBegin && all[0].msg == "GET /users/{id}"
+        assert (all[0].parent_id ?? must_span(1)).to_hex() == "00f067aa0ba902b7"
+        assert all[0].ctx == passed_on && passed_on is .Some(c) && c.trace_id.to_hex() == trace
+        assert all[1].kind == .SpanEnd && "${all[1]}".contains("200")
+        // A new trace, of a request that failed.
         let _ = http.call(.Get, "/broken")
-        let _ = http.call(.Get, "/users/7", "traceparent: 00-$trace-00f067aa0ba902b7-00\r\n")
-        assert exudate.observe.Spans.waiting() == 2
-        let queue = exudate.observe.Spans.queue()
-        defer queue.release()
-        let spans = queue.drain_all()
-        assert spans[0].name == "GET /users/{id}"
-        assert spans[0].context.trace_id.to_hex() == trace
-        assert spans[0].parent_span_id.to_hex() == "00f067aa0ba902b7"
-        assert spans[1].status.code == .Error
-        assert !exudate.observe.Spans.current().is_valid()
+        let failed = ring.drain()
+        assert failed[1].status == .Error && failed[0].parent_id is .None
+        assert exudate.observe.traceparent() == ""
+    }
+}
+
+priv fn must_span(raw: u64) -> std.log.SpanId { std.log.SpanId.from_u64(raw) ?? must_span(1) }
+
+test "a trace that is not recorded stays so, and one_in thins out the others" {
+    let ring = log.Ring.Buffer.new(64)
+    defer ring.close()
+    provide { std.sys.Host, std.Log.Null, log.Ring(ring), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig { one_in: 4 }) } {
+        let quiet = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        let r = http.call(.Get, "/users/7", "traceparent: $quiet\r\n")
+        assert std.text.from_utf8_lossy(r.body.as_bytes()) == quiet && ring.len() == 0
+        for i in 0..12u64 { let _ = http.call(.Get, "/users/7") }
+        assert ring.len() == 6
+        ring.clear()
+        for bad in ["", "00", "00-0000", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"] {
+            let _ = http.call(.Get, "/users/7", "traceparent: $bad\r\n")
+        }
+        assert ring.len() == 2
+    }
+}
+
+test "spans go to an OpenTelemetry collector through log.otlp" {
+    let queue = log.otlp.Queue.new(16)
+    defer queue.close()
+    let config = log.otlp.Config { endpoint: "https://collector.example", service_name: "shop", gzip: false }
+    provide { std.sys.Host, std.Log.Null, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/traces", 200, "")
+        http.ClientStubCtrl.on_post("/v1/logs", 200, "")
+        provide { log.otlp.Exporter(queue, .Info), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig {}) } {
+            let _ = http.call(.Get, "/users/7")
+        }
+        assert log.otlp.drain_once(queue, config) == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        let body = match sent[0].body { .Bytes(b) => std.text.from_utf8_lossy(b), _ => "" }
+        assert body.contains("GET /users/{id}") && body.contains("shop") && body.contains("http.route")
+        assert queue.failed() == 0
     }
 }

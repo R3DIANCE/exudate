@@ -1,0 +1,123 @@
+namespace exudate_kit_token_tests
+
+priv const SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv fn b64(s: str) -> str { std.enc.base64_str(s, .UrlNoPad) }
+
+priv fn bytes32(text: str) -> [u8; 32] {
+    let v = std.enc.base64_decode_vec(text, .UrlNoPad) ?? []
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+priv fn public_of(k: exudate.kit.TokenKey) -> [u8; 32] { k.public_bytes() ?? [0u8; 32] }
+
+priv fn must<T>(move o: Option<T>) -> T fails { std.NotFound } { match move o { .Some(v) => v, .None => fail std.NotFound {} } }
+
+priv fn claims() -> exudate.kit.TokenClaims {
+    exudate.kit.TokenClaims { subject: "ada", expires: 2000, issuer: "me", audience: "shop", issued: 1000, roles: ["admin"], scopes: ["a.read", "b"] }
+}
+
+/// The example of RFC 7515, appendix A.1.
+test "the published HS256 example is read" {
+    let secret = std.enc.base64_decode_vec("AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow", .UrlNoPad)?
+    let key = exudate.kit.TokenKey.shared(secret)?
+    let text = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let t = must(exudate.kit.read_token(text, [key.clone()], exudate.kit.TokenRules { issuer: "joe" }, 1_300_819_000))?
+    assert t.expires == 1_300_819_380 && t.subject == "" && t.json.contains("is_root")
+    assert exudate.kit.read_token(text, [key], exudate.kit.TokenRules {}, 1_300_819_410) is .None
+}
+
+/// The example of RFC 8037, appendix A.4. Its payload is no JSON, so only the signature is compared.
+test "Ed25519 tokens are signed as published" {
+    let key = exudate.kit.TokenKey.private(bytes32("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"))
+    assert public_of(key) == bytes32("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+    let sig = std.crypto.ed25519_sign_bytes(bytes32("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"), "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc")
+    assert std.enc.base64_str(sig, .UrlNoPad) == "hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg"
+}
+
+test "tokens come back as they were signed" {
+    let private = exudate.kit.TokenKey.private([9u8; 32])
+    let keys = [exudate.kit.TokenKey.shared(SECRET)?, private.clone()]
+    let check = [exudate.kit.TokenKey.shared(SECRET)?, exudate.kit.TokenKey.public(public_of(private))]
+    for i in 0..2u64 {
+        let text = keys[i].sign(claims())?
+        let t = must(exudate.kit.read_token(text, check, exudate.kit.TokenRules { issuer: "me", audience: "shop" }, 1500))?
+        assert t.subject == "ada" && t.roles == ["admin"] && t.scopes == ["a.read", "b"]
+        let only = exudate.kit.read_token(text, [check[1 - i].clone()], exudate.kit.TokenRules {}, 1500)
+        assert only is .None
+    }
+    assert !(try check[1].sign(claims())).is_ok()
+    assert !(try exudate.kit.TokenKey.shared("short")).is_ok()
+}
+
+priv fn read(json: str, rules: exudate.kit.TokenRules, now: u64) -> bool {
+    let key = exudate.kit.TokenKey.shared(SECRET) catch { _ => return false }
+    exudate.kit.read_token(key.sign_json(json) ?? "", [key], rules, now) is .Some(_)
+}
+
+test "time, issuer and audience are checked" {
+    let any = exudate.kit.TokenRules {}
+    let text = "{\"sub\":\"a\",\"exp\":2000}"
+    assert read(text, any, 2029) && !read(text, any, 2030)
+    assert !read(text, exudate.kit.TokenRules { leeway: 0 }, 2000)
+    assert read("{\"exp\":2000,\"nbf\":1030}", any, 1000) && !read("{\"exp\":2000,\"nbf\":1031}", any, 1000)
+    assert !read("{\"sub\":\"a\"}", any, 1000)
+    assert !read("{\"exp\":\"2000\"}", any, 1000)
+    assert !read("{\"exp\":-1}", any, 0)
+    assert !read(text, exudate.kit.TokenRules { issuer: "me" }, 1000)
+    let shop = exudate.kit.TokenRules { audience: "shop" }
+    assert !read(text, shop, 1000)
+    assert read("{\"exp\":2000,\"aud\":[\"x\",\"shop\"]}", shop, 1000)
+    assert !read("{\"exp\":2000,\"aud\":[\"x\",7]}", shop, 1000)
+    assert !read("{\"exp\":2000,\"aud\":{\"shop\":1}}", shop, 1000)
+    assert !read("[]", any, 1000) && !read("not json", any, 1000)
+}
+
+/// A token with this head and a right HMAC.
+priv fn mac(head: str, body: str, key: [u8]) -> str {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update("${b64(head)}.$body")
+    "${b64(head)}.$body.${std.enc.base64_str(m.finish(), .UrlNoPad)}"
+}
+
+test "a token cannot choose how it is checked" {
+    let private = exudate.kit.TokenKey.private([9u8; 32])
+    let public = exudate.kit.TokenKey.public(public_of(private))
+    let secret = exudate.kit.TokenKey.shared(SECRET)?
+    let body = b64("{\"sub\":\"a\",\"exp\":2000}")
+    let rules = exudate.kit.TokenRules {}
+    // No signature at all.
+    for head in ["{\"alg\":\"none\"}", "{\"alg\":\"None\"}", "{\"alg\":\"HS256\"}"] {
+        assert exudate.kit.read_token("${b64(head)}.$body.", [secret.clone(), public.clone()], rules, 1000) is .None
+    }
+    // The public key used as if it were the shared secret.
+    assert exudate.kit.read_token(mac("{\"alg\":\"HS256\"}", body, public_of(public)), [public.clone()], rules, 1000) is .None
+    // A right signature under another name, or with parts we would have to understand.
+    assert exudate.kit.read_token(mac("{\"alg\":\"HS256\"}", body, SECRET), [secret.clone()], rules, 1000) is .Some(_)
+    for head in ["{\"alg\":\"HS512\"}", "{\"alg\":\"hs256\"}", "{}", "{\"alg\":\"HS256\",\"crit\":[\"b64\"],\"b64\":false}"] {
+        assert exudate.kit.read_token(mac(head, body, SECRET), [secret.clone()], rules, 1000) is .None
+    }
+}
+
+test "a changed token is refused, whatever was changed" {
+    let key = exudate.kit.TokenKey.shared(SECRET)?
+    let good = key.sign(claims())?
+    let rules = exudate.kit.TokenRules {}
+    let keys = [key.clone()]
+    let rng = std.rand.seeded(4)
+    for _ in 0..3_000u64 {
+        let b = std.bytes.of_str(good)
+        let at = rng.below(b.len())
+        let was = b[at]
+        b[at] = "ABCDxyz-_.!= 09".byte(rng.below(15))
+        let text = std.text.from_utf8_lossy(b)
+        // Without this one, the last character of a signature could change and decode to the same bytes.
+        if b[at] != was { assert exudate.kit.read_token(text, keys, rules, 1500) is .None }
+    }
+    for text in ["", ".", "..", "...", "a.b", "a.b.c", "$good.x", "$good=", " $good", "x".repeat(9_000)] {
+        assert exudate.kit.read_token(text, keys, rules, 1500) is .None
+    }
+    for n in 0..good.len() { assert exudate.kit.read_token(good[..n], keys, rules, 1500) is .None }
+}

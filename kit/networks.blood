@@ -1,0 +1,69 @@
+/// Lists of networks.
+namespace exudate.kit
+
+/// A network that cannot be read.
+@derive(Eq, Show)
+pub struct BadNetwork { pub text: str }
+
+@derive(Copy)
+priv struct Network { v6: bool, hi: u64, lo: u64, bits: u64, allow: bool }
+
+/// Networks that may come in, and networks that may not. The smallest network an address is in counts.
+pub struct Networks { priv list: Vec<Network>, priv open: bool }
+
+/// Addresses such as `10.1.2.3` or `2001:db8::1`, or networks such as `10.0.0.0/8`. With nothing in
+/// `allow`, everybody may who is not in `deny`. A network in both is denied.
+pub fn Networks.new(allow: [str], deny: [str]) -> Networks fails { BadNetwork } {
+    let list: Vec<Network> = []
+    for i in 0..deny.len { list.push(read_network(deny[i], false)?) }
+    for i in 0..allow.len { list.push(read_network(allow[i], true)?) }
+    // Smallest first; `sort_by` keeps the order of equal ones, so deny wins.
+    list.sort_by({ (a: Network, b: Network) -> Ordering => b.bits.cmp(a.bits) })
+    Networks { list, open: allow.len == 0 }
+}
+
+/// Whether `address` may come in. Text that is no address may not.
+///
+/// An IPv4 address written as IPv6 (`::ffff:10.0.0.1`) is taken as IPv4.
+pub fn Networks.allows(n: Networks, address: str) -> bool {
+    let .Some(a) = read_address(address) else { return false }
+    for i in 0..n.list.len() {
+        let net = n.list[i]
+        if net.v6 == a.v6 && a.hi & high_mask(net.bits) == net.hi && a.lo & low_mask(net.bits) == net.lo { return net.allow }
+    }
+    n.open
+}
+
+/// The mask of the first 64 bits, for a prefix of `bits`.
+priv fn high_mask(bits: u64) -> u64 { if bits == 0 { 0 } else if bits >= 64 { ~0u64 } else { ~0u64 << (64 - bits) } }
+priv fn low_mask(bits: u64) -> u64 { if bits <= 64 { 0 } else { ~0u64 << (128 - bits) } }
+
+priv fn read_network(text: str, allow: bool) -> Network fails { BadNetwork } {
+    let cut = std.text.find(text, "/") ?? text.len()
+    let .Some(a) = read_address(text[..cut]) else { fail BadNetwork { text: text.clone() } }
+    let most: u64 = if a.v6 { 128 } else { 32 }
+    let bits = most
+    if cut < text.len() {
+        let size = text[cut + 1..]
+        bits = std.num.parse_u64(size.clone()) ?? 999
+        if bits > most || "$bits" != size { fail BadNetwork { text: text.clone() } }
+    }
+    let n = Network { v6: a.v6, hi: a.hi & high_mask(bits), lo: a.lo & low_mask(bits), bits, allow }
+    // `10.1.2.3/8` is more likely a mistake than a network.
+    if n.hi != a.hi || n.lo != a.lo { fail BadNetwork { text: text.clone() } }
+    n
+}
+
+priv fn read_address(text: str) -> Option<Network> {
+    let ip = std.sys.IpAddr.parse(text) catch { _ => return .None }
+    .Some(match ip {
+        .V4(a) => Network { v6: false, hi: a.bits().to_u64() << 32, lo: 0, bits: 0, allow: false },
+        .V6(a) => {
+            let b = a.octets()
+            let hi = std.bytes.load_u64_be(b, 0)
+            let lo = std.bytes.load_u64_be(b, 8)
+            if hi == 0 && lo >> 32 == 0xffff { Network { v6: false, hi: lo << 32, lo: 0, bits: 0, allow: false } }
+            else { Network { v6: true, hi, lo, bits: 0, allow: false } }
+        }
+    })
+}
