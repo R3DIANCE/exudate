@@ -119,7 +119,7 @@ fn cookie(r: http.Response) -> str {
 }
 
 test "a session lives behind a cookie and gets a new id at sign in" {
-    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Session.Live, exudate.MemorySessions(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 1000 }) } {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, exudate.Session.Live, exudate.MemorySessions(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 1000 }) } {
         std.sys.Clock.TestControl.advance(std.time.seconds(1000))
         assert get("/show").header("Set-Cookie") is .None
         let first = get("/add")
@@ -146,7 +146,7 @@ test "a session lives behind a cookie and gets a new id at sign in" {
 }
 
 test "a session ends when unused, and in any case after its longest time" {
-    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Session.Live, exudate.MemorySessions(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 350 }) } {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, exudate.Session.Live, exudate.MemorySessions(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 350 }) } {
         std.sys.Clock.TestControl.advance(std.time.seconds(1000))
         let c = cookie(get("/add"))
         for _ in 0..4 {
@@ -162,7 +162,7 @@ test "a session ends when unused, and in any case after its longest time" {
 }
 
 test "the memory for sessions is bounded" {
-    provide { std.sys.Host, exudate.Session.Live, exudate.MemorySessions(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
+    provide { std.sys.Host, exudate.Visit.Live, exudate.Session.Live, exudate.MemorySessions(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
         let first = cookie(get("/add"))
         let last = ""
         for _ in 0..50 { last = cookie(get("/add")) }
@@ -175,7 +175,7 @@ test "a session can live in the cookie itself" {
     let old = "an old secret that is long enough"
     let new = "a new secret that is long enough too"
     let kept = ""
-    provide { std.sys.Host, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [old.clone()]) } {
+    provide { std.sys.Host, exudate.Visit.Live, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [old.clone()]) } {
         let first = get("/login")
         kept = cookie(first)
         assert !kept.contains("ada")
@@ -184,10 +184,10 @@ test "a session can live in the cookie itself" {
         assert get("/logout", kept).header("Set-Cookie") is .Some(_)
         assert get("/huge").status == 500
     }
-    provide { std.sys.Host, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [new.clone(), old.clone()]) } {
+    provide { std.sys.Host, exudate.Visit.Live, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [new.clone(), old.clone()]) } {
         assert body(get("/show", kept)) == "ada -"
     }
-    provide { std.sys.Host, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [new.clone()]) } {
+    provide { std.sys.Host, exudate.Visit.Live, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [new.clone()]) } {
         assert body(get("/show", kept)) == "- -"
     }
 }

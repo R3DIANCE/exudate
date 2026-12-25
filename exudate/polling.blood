@@ -1,0 +1,255 @@
+/// The loop of [[serve_listener]] on `std.sys.Poll`: epoll on Linux, kqueue on macOS, and what Windows
+/// has for it.
+namespace exudate
+
+priv const READ_SIZE: u64 = 65_536
+priv const TAG_LISTEN: u64 = 1
+priv const TAG_SEAT: u64 = 2
+priv const TAG_WATCH: u64 = 3
+/// How long to wait when the system has no room for another connection.
+priv const NO_ROOM_MS: u64 = 10
+
+priv fn may_retry(e: std.sys.IoError) -> bool { e.kind == std.sys.IoKind.WouldBlock || e.is_interrupted() }
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(fd)) ?? () }
+
+priv fn poll_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor, done: |u64| -> bool) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    Crew.hang(Bell { poll: [poller.waker(std.sys.WAKE_TOKEN)?] })
+    defer Crew.take_down()
+    let door = listener.borrow().raw_fd()
+    let door_token = std.sys.Token { raw: http.uring.user_data(TAG_LISTEN, 0, 0) }
+    std.sys.Poll.register(mut poller, door, door_token, std.sys.Interest.of(.Readable))?
+    // When the door opens again, if it is closed for now.
+    let shut: Option<u64> = .None
+    let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
+    let ready: Vec<std.sys.PollEvent> = []
+    let again: Vec<u64> = []
+    let dates = http.DateCache.new()
+    let now = dates.now()
+    let tick = options.tick_ms ?? 0
+    let next_tick = now.ms
+    let drained: u64 = 0
+    defer close_all(mut f)
+    while true {
+        if !f.draining && (tick == 0 || now.ms >= next_tick) {
+            next_tick = now.ms + tick
+            if done(now.ms) {
+                f.draining = true
+                drained = now.ms + options.drain_ms
+                if shut is .None { std.sys.Poll.deregister(mut poller, door) ?? () }
+                shut = .Some(std.u64.MAX)
+                for i in 0..f.seats.len() { if f.seats[i].fd >= 0 && idle(f, i) { drop_seat(mut f, i, now, mut poller) } }
+            }
+        }
+        if std.tasks.scope_cancelled() || f.draining && (f.open == 0 || now.ms >= drained) {
+            f.over = true
+            for i in 0..f.seats.len() { if f.seats[i].fd >= 0 || f.seats[i].held.len() > 0 { drop_seat(mut f, i, now, mut poller) } }
+            return
+        }
+        if shut is .Some(until) && now.ms >= until && !(f.open >= f.most && f.cfg.queue_at_cap) {
+            std.sys.Poll.register(mut poller, door, door_token, std.sys.Interest.of(.Readable))?
+            shut = .None
+        }
+        let until: Option<u64> = f.timers.next_cached()
+        if shut is .Some(t) && t < std.u64.MAX && t > now.ms { until = .Some(std.num.min(until ?? t, t)) }
+        if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
+        if again.len() > 0 { until = .Some(now.ms) }
+        let wait: Option<u64> = match until { .Some(t) => .Some(if t > now.ms { (t - now.ms) * 1_000_000 } else { 0 }), .None => .None }
+        let polled = try std.sys.Poll.wait(mut poller, mut ready, wait)
+        if polled is .Err(e) { if e.is_interrupted() { ready.clear() } else { fail e } }
+        now = dates.now()
+        let turn = std.mem.replace(mut again, [])
+        for i in turn { if f.seats[i].fd >= 0 { serve_seat(mut f, i, now, mut poller, mut again) } }
+        for e in ready {
+            if e.token == std.sys.WAKE_TOKEN {
+                for one in move Crew.collect() { if f.deliver(move one, now) is .Some(i) { serve_seat(mut f, i, now, mut poller, mut again) } }
+                continue
+            }
+            let i = http.uring.slot(e.token.raw)
+            let gen = http.uring.gen(e.token.raw)
+            match http.uring.tag(e.token.raw) {
+                TAG_LISTEN => if shut is .None {
+                    let left = let_in(listener, mut f, now, mut poller)
+                    if left > 0 || f.open >= f.most && f.cfg.queue_at_cap {
+                        std.sys.Poll.deregister(mut poller, door) ?? ()
+                        shut = .Some(now.ms + left)
+                    }
+                },
+                TAG_WATCH => if f.watches(i, gen) is .Some(_) {
+                    f.end_wait(i, .Done, now)
+                    serve_seat(mut f, i, now, mut poller, mut again)
+                },
+                _ => if i < f.seats.len() && f.seats[i].gen == gen && f.seats[i].fd >= 0 {
+                    if (e.readable || e.hangup || e.error) && f.seats[i].reading {
+                        if !take_in(mut f, i, now, mut buffer) {
+                            drop_seat(mut f, i, now, mut poller)
+                            continue
+                        }
+                    } else if (e.hangup || e.error) && !e.writable {
+                        drop_seat(mut f, i, now, mut poller)
+                        continue
+                    }
+                    serve_seat(mut f, i, now, mut poller, mut again)
+                },
+            }
+        }
+        ready.clear()
+        while f.timers.pop_due(now.ms) is .Some(i) {
+            if f.ring_out(i, now) { serve_seat(mut f, i, now, mut poller, mut again) } else { drop_seat(mut f, i, now, mut poller) }
+        }
+    }
+}
+
+/// Nothing of a request is there, and nothing of a reply.
+priv fn idle(f: Floor, i: u64) -> bool {
+    f.seats[i].held.len() == 0 && !f.unsent(i) && !f.seats[i].conn.owed() && (f.seats[i].conn.phase() is .Reading { .. })
+}
+
+/// Lets new connections in. Returns the milliseconds to stop for when the system has no room.
+priv fn let_in(listener: std.os.Fd, mut f: Floor, now: http.Now, mut poller: std.sys.Poller) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..256 {
+        if f.open >= f.most && f.cfg.queue_at_cap { return 0 }
+        let fd = try std.sys.Net.accept_nonblocking(listener)
+        match move fd {
+            .Ok(s) => {
+                let raw = std.os.into_raw(move s)
+                if f.open >= f.most { close_raw(raw) } else {
+                    let i = f.sit(raw, now)
+                    let token = std.sys.Token { raw: http.uring.user_data(TAG_SEAT, f.seats[i].gen, i) }
+                    let ok = (try std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(.Readable))).is_ok()
+                    f.seats[i].reading = true
+                    f.arm(i)
+                    if !ok {
+                        close_raw(raw)
+                        f.clear(i)
+                    }
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock { return 0 }
+                if e.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM) { return NO_ROOM_MS }
+            }
+        }
+    }
+    0
+}
+
+/// Reads what is there. False when the client is gone.
+priv fn take_in(mut f: Floor, i: u64, now: http.Now, mut buffer: std.bytes.Bytes) -> bool needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    let fd = std.os.from_raw(f.seats[i].fd)
+    buffer.clear()
+    let got = try std.sys.Net.recv_upto(fd, mut buffer, READ_SIZE)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => {
+            if n == 0 { return false }
+            f.seats[i].conn.rx.push_bytes(buffer.view_of())
+            f.answer(i, now)
+            true
+        }
+        .Err(e) => may_retry(e),
+    }
+}
+
+/// Sends what is written, runs what may run next, and tells the poller what to look for.
+priv fn serve_seat(mut f: Floor, i: u64, now: http.Now, mut poller: std.sys.Poller, mut again: Vec<u64>) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    f.look_after(mut poller)
+    if f.seats[i].fd < 0 {
+        // The client left, and its request went on alone.
+        if f.seats[i].held.len() == 0 { f.clear(i) } else { f.arm(i) }
+        return
+    }
+    let full = false
+    let rounds: u64 = 0
+    while !full {
+        if f.unsent(i) {
+            let fd = std.os.from_raw(f.seats[i].fd)
+            let sent = try std.sys.Net.send_from(fd, f.seats[i].conn.tx, f.seats[i].conn.sent)
+            let _ = std.os.into_raw(move fd)
+            match sent {
+                .Ok(n) => {
+                    http.wrote(mut f.seats[i].conn, n, f.cfg, now.ms)
+                    if n == 0 { full = true } else if f.unsent(i) && f.seats[i].held.len() > 0 { f.seats[i].due = now.ms + f.cfg.write_ms }
+                }
+                .Err(e) => {
+                    if !may_retry(e) { return drop_seat(mut f, i, now, mut poller) }
+                    full = true
+                }
+            }
+            continue
+        }
+        let phase = f.seats[i].conn.phase()
+        if phase is .Closed { return drop_seat(mut f, i, now, mut poller) }
+        if f.seats[i].held.len() > 0 {
+            if f.seats[i].waiting { break }
+            f.run_on(i, now)
+            f.look_after(mut poller)
+            if !f.unsent(i) { break }
+        } else if phase is .Reading { .. } && f.seats[i].conn.owed() {
+            f.answer(i, now)
+            if !f.unsent(i) && f.seats[i].held.len() == 0 { break }
+        } else {
+            if f.draining && idle(f, i) { return drop_seat(mut f, i, now, mut poller) }
+            if phase is .Closing { .. } { shut_down(f.seats[i].fd) }
+            break
+        }
+        rounds += 1
+        if rounds >= 16 {
+            // Others get their turn.
+            again.push(i)
+            break
+        }
+    }
+    let reading = f.listens(i)
+    let writing = full
+    if reading != f.seats[i].reading || writing != f.seats[i].writing {
+        let want = if reading { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+        if writing { want = want.with(.Writable) }
+        let token = std.sys.Token { raw: http.uring.user_data(TAG_SEAT, f.seats[i].gen, i) }
+        if (try std.sys.Poll.modify(mut poller, f.seats[i].fd, token, want)).is_err() { return drop_seat(mut f, i, now, mut poller) }
+        f.seats[i].reading = reading
+        f.seats[i].writing = writing
+    }
+    f.arm(i)
+}
+
+priv fn shut_down(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Starts and stops looking at sockets of the app.
+pub fn Floor.look_after(mut f: Floor, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    if f.unwatch.len() > 0 {
+        for one in std.mem.replace(mut f.unwatch, []) { std.sys.Poll.deregister(mut poller, one.1) ?? () }
+    }
+    if f.watch.len() == 0 { return }
+    for i in std.mem.replace(mut f.watch, []) {
+        let ticket = f.seats[i].held[0].ticket
+        if f.watches(i, ticket) is .Some(fd) {
+            let token = std.sys.Token { raw: http.uring.user_data(TAG_WATCH, ticket, i) }
+            if (try std.sys.Poll.register(mut poller, fd, token, std.sys.Interest.of(.Readable))).is_err() { f.hurry(i) }
+        }
+    }
+}
+
+/// Ends a connection.
+priv fn drop_seat(mut f: Floor, i: u64, now: http.Now, mut poller: std.sys.Poller) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let fd = f.seats[i].fd
+    let stays = f.leave(i, now)
+    f.look_after(mut poller)
+    if fd >= 0 {
+        std.sys.Poll.deregister(mut poller, fd) ?? ()
+        close_raw(fd)
+        f.seats[i].fd = -1
+    }
+    if stays { f.arm(i) } else { f.clear(i) }
+}
+
+priv fn close_all(mut f: Floor) needs { std.sys.Net } {
+    for i in 0..f.seats.len() { if f.seats[i].fd >= 0 { close_raw(f.seats[i].fd) } }
+}

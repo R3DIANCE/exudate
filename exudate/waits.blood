@@ -1,0 +1,261 @@
+/// Handlers that wait without holding up the server.
+///
+/// Blood compiles a handler to plain code on one thread, so it cannot be paused in the middle. What
+/// [[serve_listener]] does instead: a handler that has to wait stops with [[WaitError.Parked]], the
+/// server takes other requests, and when the wait is over the handler runs again from its start. The
+/// waits it finished before then return at once.
+///
+/// So code in front of a wait runs again, and has to come to the same waits in the same order. A job
+/// given to [[work]] runs once.
+namespace exudate
+
+/// Why a wait gave nothing. Pass it on with `?`: the server and the layers know what to do.
+@derive(Eq, Show)
+pub enum WaitError {
+    /// The request waits. This is no failure: the handler runs again later.
+    Parked,
+    /// It took longer than allowed. Answered with 504.
+    TimedOut,
+    /// The job failed, for its reason. Answered with 502.
+    Failed { reason: str },
+    /// Too many requests or jobs wait already, or nothing here can wait. Answered with 503.
+    Refused,
+    /// The client left, or the server stops.
+    Gone,
+    /// The handler came to another wait than the time before. Answered with 500.
+    Changed,
+}
+
+impl http.Status for WaitError {
+    fn status(e: Self) -> u16 {
+        match e { .Parked | .Refused | .Gone => 503, .TimedOut => 504, .Failed { .. } => 502, .Changed => 500 }
+    }
+}
+
+/// Something for [[Worker]] to do.
+@derive(Eq, Show)
+pub struct Job { pub name: str, pub input: str = "" }
+
+/// Does the jobs of [[work]] on other threads, several at a time. They may block: ask a database, call
+/// another server, calculate for long. Write a layer for it and give it to [[serve_with_workers]].
+pub shareable service Worker default Worker.None {
+    /// The result, or the reason why there is none.
+    fn run(job: Job) -> Result<str, str>
+}
+
+/// Does no jobs.
+pub layer Worker.None: Worker {
+    fn run(job: Job) -> Result<str, str> { .Err("no worker for ${job.name}") }
+}
+
+/// Lets the request wait for some time.
+pub fn sleep(time: std.time.Duration) needs { Waits } fails { WaitError } {
+    if time.ns <= 0 { return }
+    match Waits.wait(.Sleep { ns: time.ns.to_u64() }) { .Done => {}, other => fail reason_of(other) }
+}
+
+/// Has a job done by [[Worker]] and waits for its result.
+pub fn work(name: str, input: str) -> str needs { Waits } fails { WaitError } {
+    let all = work_all([Job { name: name.clone(), input: input.clone() }])?
+    if all.len() > 0 { all[0].clone() } else { "" }
+}
+
+/// Has several jobs done at the same time. The results are in the order of the jobs. When one fails,
+/// so does this.
+pub fn work_all(jobs: Vec<Job>) -> Vec<str> needs { Waits } fails { WaitError } {
+    if jobs.len() == 0 { return [] }
+    match Waits.wait(.Work { jobs: jobs.clone() }) {
+        .Results(all) => {
+            let out: Vec<str> = []
+            for r in all { match r { .Ok(text) => out.push(text.clone()), .Err(reason) => fail WaitError.Failed { reason: reason.clone() } } }
+            out
+        }
+        other => fail reason_of(other),
+    }
+}
+
+/// Waits until a socket has something to read, or its other side closed it. The socket stays yours:
+/// keep it outside of the handler, which starts over.
+pub fn readable(fd: std.os.BorrowedFd, within: std.time.Duration) needs { Waits } fails { WaitError } {
+    let ns: u64 = if within.ns > 0 { within.ns.to_u64() } else { 0 }
+    match Waits.wait(.Readable { fd: fd.raw_fd(), ns }) { .Done => {}, other => fail reason_of(other) }
+}
+
+priv fn reason_of(w: Waited) -> WaitError {
+    match w {
+        .TimedOut => .TimedOut,
+        .Refused => .Refused,
+        .Gone => .Gone,
+        .Changed => .Changed,
+        .Parked => .Parked,
+        .Done | .Results(_) => .Changed,
+    }
+}
+
+pub enum Wait { Sleep { ns: u64 }, Work { jobs: Vec<Job> }, Readable { fd: i32, ns: u64 } }
+
+@derive(Eq)
+pub enum Waited { Done, Results(Vec<Result<str, str>>), Parked, TimedOut, Refused, Gone, Changed }
+
+/// Tells one wait from another, to notice a handler that does not repeat itself.
+priv fn Wait.mark(w: Wait) -> u64 {
+    match w {
+        .Sleep { ns } => std.hash.mix64(ns ^ 1),
+        .Readable { fd, ns } => std.hash.mix64(ns ^ fd.to_i64().to_u64() << 32 ^ 2),
+        .Work { jobs } => {
+            let h: u64 = 3
+            for i in 0..jobs.len() {
+                h = std.hash.fnv1a_from(std.hash.mix64(h + jobs[i].name.len()), jobs[i].name)
+                h = std.hash.fnv1a_from(std.hash.mix64(h + jobs[i].input.len()), jobs[i].input)
+            }
+            h
+        }
+    }
+}
+
+priv struct Past { mark: u64, got: Waited }
+
+/// A request between its runs.
+pub struct Round {
+    /// The waits it finished.
+    priv past: Vec<Past> = [],
+    /// How many of them this run has come to.
+    priv at: u64 = 0,
+    /// What it waits for now.
+    priv ask: Option<Asked> = .None,
+    /// What layers remember about it.
+    priv notes: Vec<(str, str)> = [],
+    /// When it first came to a wait, in nanoseconds of the clock.
+    priv since: u64 = 0,
+    priv runs: u64 = 0,
+    /// It goes on when the client leaves.
+    priv alone: bool = false,
+}
+
+priv struct Asked { mark: u64, wait: Wait }
+
+/// A request that waits, or stands behind one that does.
+pub struct Held {
+    priv round: Round,
+    priv wire: http.WireRequest,
+    priv rx: std.bytes.Bytes,
+    /// Finished replies that go out behind this one.
+    priv after: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// When the wait is over, in nanoseconds of the clock, and whether that is good or it has failed.
+    priv due: u64 = 0,
+    priv good: bool = false,
+    /// Which jobs are meant, see [[Crew]].
+    priv ticket: u64 = 0,
+    priv missing: u64 = 0,
+    /// The wait is over, and the request can run again.
+    priv got: Option<Waited> = .None,
+    priv results: Vec<Result<str, str>> = [],
+}
+
+/// Lets handlers wait, see [[sleep]] and [[work]]. [[Visit.Live]] provides it. Layers of your own that act after the handler should
+/// look at `parked` first: when it is true, the reply is not one, and the request comes again.
+pub service Waits default Waits.None {
+    fn wait(w: Wait) -> Waited
+    /// The request in progress stopped to wait.
+    fn parked() -> bool
+    /// The request ran before, and waited. Count it only once.
+    fn again() -> bool
+    /// When the request first came to a wait, or `now` when it did not yet.
+    fn since(now: u64) -> u64
+    /// Remembers something about a request that is parked, for its next run.
+    fn keep(key: str, value: str)
+    fn kept(key: str) -> Option<str>
+    /// Has the request finished even when the client leaves.
+    fn finish_alone()
+    /// The rest is for the server. `clear` drops what the last request left.
+    fn clear()
+    fn inside() -> bool
+    fn enter(move r: Round)
+    fn leave() -> Round
+    fn holding() -> bool
+    fn hold(move h: Held)
+    fn take_held() -> Vec<Held>
+    /// How many requests may still begin to wait.
+    fn allow(n: u64)
+}
+
+/// Refuses to wait. It is there so that apps which never wait need not provide anything.
+pub layer Waits.None: Waits {
+    fn wait(w: Wait) -> Waited { .Refused }
+    fn parked() -> bool { false }
+    fn again() -> bool { false }
+    fn since(now: u64) -> u64 { now }
+    fn keep(key: str, value: str) {}
+    fn kept(key: str) -> Option<str> { .None }
+    fn finish_alone() {}
+    fn clear() {}
+    fn inside() -> bool { false }
+    fn enter(move r: Round) {}
+    fn leave() -> Round { Round {} }
+    fn holding() -> bool { false }
+    fn hold(move h: Held) {}
+    fn take_held() -> Vec<Held> { [] }
+    fn allow(n: u64) {}
+}
+
+/// Waits on the spot. For tests, and for servers other than [[serve_listener]], where a request that
+/// waits then holds up the others. Provide it behind [[Visit.Live]].
+pub layer Waits.Inline: Waits needs { Worker, std.sys.Clock, std.sys.Poll } {
+    fn wait(w: Wait) -> Waited {
+        match w {
+            .Sleep { ns } => {
+                std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+                .Done
+            }
+            .Work { jobs } => {
+                let out: Vec<Result<str, str>> = []
+                for i in 0..jobs.len() { out.push(Worker.run(jobs[i])) }
+                .Results(move out)
+            }
+            .Readable { fd, ns } => wait_here(fd, ns) catch { _ => .Refused },
+        }
+    }
+    fn parked() -> bool { false }
+    fn again() -> bool { false }
+    fn since(now: u64) -> u64 { now }
+    fn keep(key: str, value: str) {}
+    fn kept(key: str) -> Option<str> { .None }
+    fn finish_alone() {}
+    fn clear() {}
+    fn inside() -> bool { false }
+    fn enter(move r: Round) {}
+    fn leave() -> Round { Round {} }
+    fn holding() -> bool { false }
+    fn hold(move h: Held) {}
+    fn take_held() -> Vec<Held> { [] }
+    fn allow(n: u64) {}
+}
+
+priv fn wait_here(fd: i32, ns: u64) -> Waited needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p) ?? ()
+    std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut p, mut ready, .Some(ns))?
+    if ready.len() > 0 { .Done } else { .TimedOut }
+}
+
+priv const MOST_WAITS: u64 = 100
+
+/// What [[Visit.Live]] keeps for the request in progress and those behind it.
+priv struct Desk { round: Round = Round {}, held: Vec<Held> = [], room: u64 = 0 }
+
+priv fn next_step(mut d: Desk, w: Wait) -> Waited {
+    if d.round.ask is .Some(_) { return .Parked }
+    let mark = w.mark()
+    let n = d.round.past.len()
+    if d.round.at < n {
+        let at = d.round.at
+        d.round.at += 1
+        return if d.round.past[at].mark == mark { d.round.past[at].got.clone() } else { .Changed }
+    }
+    if n > 0 && (d.round.past[n - 1].got is .Gone | .TimedOut) { return d.round.past[n - 1].got.clone() }
+    if n >= MOST_WAITS || n == 0 && d.held.len() >= d.room { return .Refused }
+    d.round.ask = .Some(Asked { mark, wait: w.clone() })
+    .Parked
+}

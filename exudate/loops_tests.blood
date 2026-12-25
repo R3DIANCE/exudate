@@ -1,0 +1,247 @@
+namespace exudate_tests
+
+fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+}
+
+/// Sends the parts with a pause after each, and returns what comes back.
+fn talk_slowly(port: u16, parts: Vec<str>, pause_ms: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    try {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        for p in parts {
+            std.sys.Net.send(fd, p)?
+            std.sys.Clock.sleep(std.time.millis(pause_ms))
+        }
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+    } catch { _ => {} }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Says all it has to say, closes its side, and reads the rest.
+fn talk_and_close(port: u16, text: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    try {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, text)?
+        std.sys.Net.shutdown_write(fd)?
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+    } catch { _ => {} }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "nobody can slip a request past the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let hidden = "GET /naps/1 HTTP/1.1\r\nHost: a\r\n\r\n"
+            for one in [
+                "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nabcde$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nabcde$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nabcde$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;a\nb\r\nabcde\r\n0\r\n\r\n$hidden",
+                "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff1\r\nabcde$hidden",
+                "GET /fast/1 HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n$hidden",
+                "GET /fast/1 HTTP/1.1\r\nHost: a\r\n folded: x\r\n\r\n$hidden",
+                "GET /fast/1 HTTP/1.1\nHost: a\n\n$hidden",
+                "GET /fast/1 HTTP/1.1\r\n\r\n$hidden",
+                "GET http://b/fast/1 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n$hidden",
+                "GET /fast/1 HTTP/2.0\r\nHost: a\r\n\r\n$hidden",
+                "CONNECT a:80 HTTP/1.1\r\nHost: a\r\n\r\n$hidden",
+                "GET /${"x".repeat(100_000)} HTTP/1.1\r\nHost: a\r\n\r\n$hidden",
+                "\u{16}\u{3}\u{1}\u{2}\u{0}\u{1}\r\n\r\n$hidden",
+            ] {
+                // Also behind a request that waits, where the bytes lie in the buffer for a while.
+                for front in ["", ask_for("/nap/3")] {
+                    let got = talk(port, "$front$one")
+                    let last = bodies(got)
+                    let ok = if front.len() > 0 { last.starts_with("n3 4") || last.starts_with("n3 5") } else { last.starts_with("4") || last.starts_with("5") }
+                    let shown = one[..std.num.min(one.len(), 90)].clone()
+                    yes(mut wrong, ok && last.len() <= front.len() + 6, "$shown -> ${last[..std.num.min(last.len(), 60)]}")
+                }
+            }
+            yes(mut wrong, Tally.of("run") == 0, "a hidden request ran")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "requests may come in any pieces" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let body = "{\"text\":\"milk\"}"
+            let whole = "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body${last_for("/fast/2")}"
+            for size in [1u64, 7, 64] {
+                let parts: Vec<str> = []
+                let at: u64 = 0
+                while at < whole.len() {
+                    parts.push(whole[at..std.num.min(at + size, whole.len())].clone())
+                    at += size
+                }
+                same(mut wrong, bodies(talk_slowly(port, parts, if size == 1 { 0 } else { 2 })), "$body f2")
+            }
+            let expects: Vec<str> = ["POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n", body.clone()]
+            same(mut wrong, bodies(talk_slowly(port, expects, 50)), "100 $body")
+            same(mut wrong, bodies(talk_and_close(port, "${ask_for("/fast/1")}${ask_for("/fast/2")}")), "f1 f2")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "connections do not see each other's bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let all: Vec<str> = std.tasks.for_n_bounded(24, 24, { who =>
+                let bad = ""
+                for round in 0..40u64 {
+                    let text = "${who}-${round}-".repeat(1 + (who * 7 + round * 13) % 400)
+                    let body = "{\"text\":\"$text\"}"
+                    let more = if round % 3 == 0 { ask_for("/nap/1") } else { ask_for("/fast/$who") }
+                    let one = if round % 3 == 0 { "n1" } else { "f$who" }
+                    let got = bodies(talk(port, "${more}POST /echo HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body${last_for("/fast/${who * 1000 + round}")}"))
+                    if got != "$one $body f${who * 1000 + round}" { bad = "$who $round: ${got[..std.num.min(got.len(), 200)]}" }
+                    // Some leave in the middle.
+                    if round % 5 == 0 { vanish(port, "${ask_for("/big/300")}${ask_for("/nap/50")}GET /fa", if round % 10 == 0 { 0 } else { 3 }) }
+                }
+                bad
+            })
+            for b in all { yes(mut wrong, b.len() == 0, b) }
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "slow and silent clients are dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 100, config: http.Config { idle_ms: 300, write_ms: 300, linger_ms: 100 } }
+        let wrong = with_options(options, exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let from = std.sys.Clock.now()
+            same(mut wrong, talk(port, ""), "")
+            same(mut wrong, bodies(talk(port, "GET /fast/1 HTTP/1.1\r\nHo")), "408")
+            // It asks for more than any buffer of the system holds, and does not read.
+            vanish(port, ask_for("/big/40000").repeat(3), 800)
+            let took = std.sys.Clock.now() - from
+            yes(mut wrong, took > 1_300_000_000 && took < 4_000_000_000, "took ${took / 1_000_000} ms")
+            same(mut wrong, bodies(talk(port, last_for("/fast/1"))), "f1")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "there is a limit to connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        for queue in [false, true] {
+            let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 500, max_conns: 2, config: http.Config { queue_at_cap: queue } }
+            let wrong = with_options(options, exudate.ServeConfig {}, 0, { port =>
+                let wrong: Vec<str> = []
+                scope {
+                    let a = fork { bodies(talk(port, last_for("/nap/200"))) }
+                    let b = fork { bodies(talk(port, last_for("/nap/200"))) }
+                    std.sys.Clock.sleep(std.time.millis(80))
+                    same(mut wrong, bodies(talk(port, last_for("/fast/1"))), if queue { "f1" } else { "" })
+                    same(mut wrong, a.join_ok(), "n200")
+                    same(mut wrong, b.join_ok(), "n200")
+                }
+                same(mut wrong, bodies(talk(port, last_for("/fast/2"))), "f2")
+                wrong
+            })?
+            assert wrong == []
+        }
+    }
+}
+
+/// Stops while a request waits and another connection is idle.
+test "a server that stops finishes what it began" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let systems: Vec<exudate.System> = if std.os.linux() { [exudate.System.Poll, exudate.System.Ring] } else { [exudate.System.Poll] }
+        for system in systems {
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let from = std.sys.Clock.now()
+            scope {
+                let idle = fork { talk(port, "") }
+                let short = fork { talk(port, ask_for("/nap/300")) }
+                let long = fork { talk(port, ask_for("/nap/20000")) }
+                let r = provide { exudate.Visit.Live, SlowLive, Slow.Http.App } {
+                    exudate.serve_until(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 600 }, exudate.ServeConfig { system }, { _ => std.sys.Clock.now() - from > 150_000_000 })
+                }
+                assert r is .Ok(_)
+                let took = std.sys.Clock.now() - from
+                assert took > 700_000_000 && took < 2_500_000_000
+                assert idle.join_ok() == ""
+                let reply = short.join_ok()
+                assert bodies(reply) == "n300"
+                assert reply.contains("Connection: close")
+                assert long.join_ok() == ""
+            }
+        }
+    }
+}
+
+@derive(http.Api)
+service Listening {
+    @http.get(path: "/hear")
+    fn hear() -> str fails { exudate.WaitError }
+}
+
+/// Waits for a socket of its own, which another program would write to.
+layer ListeningLive(raw: i32): Listening needs { exudate.Waits, std.sys.Net } {
+    fn hear() -> str fails { exudate.WaitError } {
+        let fd = std.os.from_raw(raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        exudate.readable(fd.borrow(), std.time.millis(400))?
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut got, 100) ?? 0
+        std.text.from_utf8_lossy(got.view_of())
+    }
+}
+
+test "a request waits for a socket of the app" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let systems: Vec<exudate.System> = if std.os.linux() { [exudate.System.Poll, exudate.System.Ring] } else { [exudate.System.Poll] }
+        for system in systems {
+            let other = http.listen(0)?
+            defer std.sys.Net.close_quiet(move other)
+            let far = dial(std.sys.Net.local_port(other)?)?
+            defer std.sys.Net.close_quiet(move far)
+            let near = std.sys.Net.accept(other)?
+            defer std.sys.Net.close_quiet(move near)
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            scope {
+                let client = fork {
+                    defer done.store(true, .Release)
+                    // The third waits until its time is over.
+                    bodies(talk(port, "${ask_for("/hear")}${ask_for("/hear")}${last_for("/hear")}"))
+                }
+                let talker = fork {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    std.sys.Net.send(far, "one") ?? ()
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    std.sys.Net.send(far, "two") ?? ()
+                }
+                let r = provide { exudate.Visit.Live, ListeningLive(near.borrow().raw_fd()), Listening.Http.App } {
+                    exudate.serve_until(listener, http.ServeOptions { tick_ms: .Some(5) }, exudate.ServeConfig { system }, { _ => done.load(.Acquire) })
+                }
+                talker.join_ok()
+                assert r is .Ok(_)
+                assert client.join_ok() == "one two 504"
+            }
+        }
+    }
+}

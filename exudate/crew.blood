@@ -1,0 +1,116 @@
+/// The threads behind [[work]], and what goes between them and the server.
+namespace exudate
+
+/// A job of a request that waits.
+pub struct Errand { priv slot: u64, priv ticket: u64, priv place: u64, priv job: Job }
+pub struct Finished { priv slot: u64, priv ticket: u64, priv place: u64, priv result: Result<str, str> }
+
+/// Wakes the thread of the server. It holds one of the two, or nothing.
+pub struct Bell { priv poll: Vec<std.sys.Waker> = [], priv ring: Vec<std.sys.UringWake> = [] }
+
+fn Bell.strike(b: Bell) {
+    if b.poll.len() > 0 { b.poll[0].wake() }
+    if b.ring.len() > 0 { b.ring[0].signal() }
+}
+
+priv fn drop_bell(move b: Bell) {
+    let Bell { poll, ring } = move b
+    for w in move poll { std.sys.Waker.release(move w) }
+    for w in move ring { std.sys.UringWake.close(move w) }
+}
+
+priv fn take_bell(move b: std.sync.Mutex<Bell>) { drop_bell(b.into_inner()) }
+
+/// Hands jobs to the threads and results back. One for each copy of the app.
+pub shareable service Crew default Crew.None {
+    /// False when too many jobs wait already.
+    fn ask(move all: Vec<Errand>) -> bool
+    /// Drops the jobs of a request that nobody has started.
+    fn forget(ticket: u64)
+    /// The next job, or nothing when the server has stopped. Waits for one.
+    fn next() -> Option<Errand>
+    fn done(move f: Finished)
+    fn collect() -> Vec<Finished>
+    fn hang(move b: Bell)
+    /// Tells the ring to notice the bell.
+    fn listen(mut ring: std.sys.Uring, id: u64) -> bool
+    fn quiet()
+    fn take_down()
+    fn stop()
+}
+
+pub layer Crew.None: Crew {
+    fn ask(move all: Vec<Errand>) -> bool { false }
+    fn forget(ticket: u64) {}
+    fn next() -> Option<Errand> { .None }
+    fn done(move f: Finished) {}
+    fn collect() -> Vec<Finished> { [] }
+    fn hang(move b: Bell) { drop_bell(move b) }
+    fn listen(mut ring: std.sys.Uring, id: u64) -> bool { false }
+    fn quiet() {}
+    fn take_down() {}
+    fn stop() {}
+}
+
+pub layer Crew.Live(room: u64): Crew {
+    let waiting: std.sync.Mutex<Vec<Errand>> = std.sync.Mutex.new<Vec<Errand>>([])
+    let finished: std.sync.Mutex<Vec<Finished>> = std.sync.Mutex.new<Vec<Finished>>([])
+    let bell: std.sync.Mutex<Bell> = std.sync.Mutex.new<Bell>(Bell {})
+    defer take_bell(move bell)
+    // One for each job, so that a thread without any sleeps.
+    let turns: std.sync.Channel<u64> = new_turns()
+    defer end_turns(move turns)
+
+    fn ask(move all: Vec<Errand>) -> bool {
+        let n = all.len()
+        let fits = waiting.with { mut w =>
+            let ok = w.len() + n <= room
+            if ok { for e in move all { w.push(move e) } }
+            ok
+        }
+        if fits { for i in 0..n { let _ = turns.send(i) } }
+        fits
+    }
+    fn forget(ticket: u64) { waiting.with { mut w => w.retain({ e => e.ticket != ticket }) } }
+    fn next() -> Option<Errand> {
+        while true {
+            let _ = turns.recv() catch { _ => return .None }
+            // A job that was dropped leaves its turn behind.
+            let one: Option<Errand> = waiting.with { mut w => w.try_remove(0) }
+            if one is .Some(_) { return one }
+        }
+        .None
+    }
+    fn done(move f: Finished) {
+        let first = finished.with { mut all =>
+            all.push(move f)
+            all.len() == 1
+        }
+        if first { bell.with { b => b.strike() } }
+    }
+    fn collect() -> Vec<Finished> { finished.with { mut all => std.mem.replace(mut all, []) } }
+    fn hang(move b: Bell) {
+        let old: Bell = bell.with { mut now => std.mem.replace(mut now, move b) }
+        drop_bell(move old)
+    }
+    fn listen(mut ring: std.sys.Uring, id: u64) -> bool {
+        bell.with { b => b.ring.len() > 0 && ring.push_poll_wake(b.ring[0], id) }
+    }
+    fn quiet() { bell.with { b => if b.ring.len() > 0 { b.ring[0].drain() } } }
+    fn take_down() {
+        let old: Bell = bell.with { mut now => std.mem.replace(mut now, Bell {}) }
+        drop_bell(move old)
+    }
+    fn stop() { turns.close() }
+}
+
+priv fn new_turns() -> std.sync.Channel<u64> { std.sync.Channel.unbounded<u64>() }
+priv fn end_turns(move turns: std.sync.Channel<u64>) { std.sync.Channel.release(move turns) }
+
+/// Does jobs until the server stops.
+priv fn do_jobs() needs { Crew, Worker } {
+    while Crew.next() is .Some(e) {
+        let result = Worker.run(e.job)
+        Crew.done(Finished { slot: e.slot, ticket: e.ticket, place: e.place, result: move result })
+    }
+}

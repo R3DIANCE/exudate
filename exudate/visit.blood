@@ -59,7 +59,8 @@ pub fn check<T: exudate.kit.Valid>(input: T) needs { Visit } fails { Invalid } {
 
 priv struct Seen { id: str = "", nonce: str = "", caller: Option<Caller> = .None, language: str = "", last: str = "", issues: Vec<exudate.kit.Issue> = [] }
 
-pub layer Visit.Live: Visit {
+/// Also provides [[Waits]].
+pub layer Visit.Live: Visit, Waits {
     let now: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
     fn id() -> str { now.with { s => s.id.clone() } }
     fn nonce() -> str { now.with { s => s.nonce.clone() } }
@@ -84,6 +85,69 @@ pub layer Visit.Live: Visit {
         now.with { mut s => s.language = move language }
     }
     fn swap_issues(move issues: Vec<exudate.kit.Issue>) -> Vec<exudate.kit.Issue> { now.with { mut s => std.mem.replace(mut s.issues, move issues) } }
+
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new<Desk>(Desk {})
+    // Looked at for every request, so they are outside of the lock.
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let used: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let within: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let behind: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn wait(w: Wait) -> Waited {
+        used.store(true, .Relaxed)
+        let got = desk.with { mut d => next_step(mut d, w) }
+        if got is .Parked { stopped.store(true, .Relaxed) }
+        got
+    }
+    fn parked() -> bool { stopped.load(.Relaxed) }
+    fn again() -> bool { within.load(.Relaxed) && desk.with { d => d.round.runs > 0 } }
+    fn since(now: u64) -> u64 { if !within.load(.Relaxed) { now } else { desk.with { d => if d.round.since > 0 { d.round.since } else { now } } } }
+    fn keep(key: str, value: str) {
+        used.store(true, .Relaxed)
+        desk.with { mut d =>
+            d.round.notes.retain({ x => x.0 != key })
+            d.round.notes.push((key.clone(), value.clone()))
+        }
+    }
+    fn kept(key: str) -> Option<str> {
+        if !within.load(.Relaxed) { return .None }
+        desk.with { d =>
+            let found: Option<str> = .None
+            for i in 0..d.round.notes.len() { if d.round.notes[i].0 == key { found = .Some(d.round.notes[i].1.clone()) } }
+            found
+        }
+    }
+    fn finish_alone() {
+        used.store(true, .Relaxed)
+        desk.with { mut d => d.round.alone = true }
+    }
+    fn clear() {
+        if !used.load(.Relaxed) { return }
+        used.store(false, .Relaxed)
+        stopped.store(false, .Relaxed)
+        desk.with { mut d => d.round = Round {} }
+    }
+    fn inside() -> bool { within.load(.Relaxed) }
+    fn enter(move r: Round) {
+        within.store(true, .Relaxed)
+        stopped.store(false, .Relaxed)
+        desk.with { mut d => d.round = move r }
+    }
+    fn leave() -> Round {
+        within.store(false, .Relaxed)
+        stopped.store(false, .Relaxed)
+        desk.with { mut d => std.mem.replace(mut d.round, Round {}) }
+    }
+    fn holding() -> bool { behind.load(.Relaxed) }
+    fn hold(move h: Held) {
+        desk.with { mut d => d.held.push(move h) }
+        behind.store(true, .Relaxed)
+    }
+    fn take_held() -> Vec<Held> {
+        behind.store(false, .Relaxed)
+        desk.with { mut d => std.mem.replace(mut d.held, []) }
+    }
+    fn allow(n: u64) { desk.with { mut d => d.room = n } }
 }
 
 /// Which paths a layer applies to: those under `only`, or all when it is empty, without those under

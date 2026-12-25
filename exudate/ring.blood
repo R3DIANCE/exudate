@@ -1,0 +1,291 @@
+/// The loop of [[serve_listener]] on io_uring. The kernel takes new connections, reads and writes by
+/// itself, so one system call hands over the work of many connections and brings back what is done.
+///
+/// It needs Linux 6.0, and a sandbox that lets `io_uring_setup` through. Where that is missing,
+/// [[serve_listener]] uses the loop in `polling.blood`.
+namespace exudate
+
+priv const TAG_SEND: u64 = 4
+priv const TAG_ALARM: u64 = 5
+priv const TAG_BELL: u64 = 6
+priv const TAG_CANCEL: u64 = 7
+/// How many connections the kernel may take before we hear of it.
+priv const DOORS: u64 = 8
+/// Results looked at in one go, before timers get their turn.
+priv const MOST_RESULTS: u64 = 4_096
+/// Bytes that may arrive while the client does not read its replies.
+priv const UNREAD: u64 = 262_144
+
+/// The ring, and what belongs to the loop and not to a seat.
+priv struct Rig {
+    /// Which doors the kernel holds.
+    doors: u64 = 0,
+    alarms: u64 = 0,
+    alarm_at: u64 = 0,
+    again: Vec<u64> = [],
+}
+
+/// False when there is no ring here, and nothing was served.
+priv fn ring_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor, done: |u64| -> bool) -> bool needs { http.App, Waits, Crew, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(door) = std.sys.Net.native_fd(listener) else { return false }
+    let .Some(ring) = std.sys.Uring.open(door) else { return false }
+    if std.sys.UringWake.open(door) is .Some(w) { Crew.hang(Bell { ring: [move w] }) }
+    let r = try ring_turns(listener, options, mut f, mut ring, done)
+    std.sys.Uring.close(move ring)
+    Crew.take_down()
+    close_all(mut f)
+    match r { .Ok(_) => true, .Err(e) => fail e }
+}
+
+priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor, mut ring: std.sys.Uring, done: |u64| -> bool) needs { http.App, Waits, Crew, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rig = Rig {}
+    let dates = http.DateCache.new()
+    let now = dates.now()
+    let tick = options.tick_ms ?? 0
+    let next_tick = now.ms
+    let drained: u64 = 0
+    // When new connections are welcome again, if they are not for now.
+    let shut: u64 = 0
+    let _ = Crew.listen(mut ring, http.uring.user_data(TAG_BELL, 0, 0))
+    while true {
+        if !f.draining && (tick == 0 || now.ms >= next_tick) {
+            next_tick = now.ms + tick
+            if done(now.ms) {
+                f.draining = true
+                drained = now.ms + options.drain_ms
+                for k in 0..DOORS { if rig.doors >> k & 1 == 1 { let _ = ring.push_cancel_accept(http.uring.user_data(TAG_LISTEN, 0, k), http.uring.user_data(TAG_CANCEL, 0, 0)) } }
+                for i in 0..f.seats.len() { if f.seats[i].fd >= 0 && !f.seats[i].closing && idle(f, i) { part_with(mut f, i, now, mut ring) } }
+            }
+        }
+        if std.tasks.scope_cancelled() || f.draining && (f.open == 0 || now.ms >= drained) {
+            f.over = true
+            for i in 0..f.seats.len() { if !f.seats[i].closing && (f.seats[i].fd >= 0 || f.seats[i].held.len() > 0) { part_with(mut f, i, now, mut ring) } }
+            return
+        }
+        if !f.draining && now.ms >= shut { open_doors(listener, f, mut ring, mut rig) }
+        let until: Option<u64> = f.timers.next_cached()
+        if shut > now.ms { until = .Some(std.num.min(until ?? shut, shut)) }
+        if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
+        let least: u32 = if rig.again.len() > 0 { 0 } else { 1 }
+        if until is .Some(t) && least > 0 {
+            if t <= now.ms { least = 0 } else if rig.alarms == 0 || rig.alarm_at > t {
+                // It also ends with the next result, so it is set anew for every wait.
+                if ring.push_timeout((t - now.ms) * 1_000_000, http.uring.user_data(TAG_ALARM, 0, 0)) {
+                    rig.alarms += 1
+                    rig.alarm_at = t
+                } else {
+                    least = 0
+                }
+            }
+        }
+        let rc = ring.submit_and_wait(least)
+        if rc < 0 && !(rc == -std.os.EINTR || rc == -std.os.EAGAIN || rc == -std.os.EBUSY || rc == -std.os.ENOMEM) { fail std.sys.io_of(-rc, "io_uring") }
+        now = dates.now()
+        let turn = std.mem.replace(mut rig.again, [])
+        for i in turn { attend(mut f, i, now, mut ring, mut rig) }
+        let seen: u64 = 0
+        while seen < MOST_RESULTS {
+            let e = ring.pop_cqe()
+            if !e.ok { break }
+            seen += 1
+            let i = http.uring.slot(e.user_data)
+            match http.uring.tag(e.user_data) {
+                TAG_SEAT => got_bytes(mut f, i, e, now, mut ring, mut rig),
+                TAG_SEND => did_send(mut f, i, e, now, mut ring, mut rig),
+                TAG_LISTEN => {
+                    rig.doors = rig.doors & ~(1u64 << i)
+                    if e.res >= 0 { welcome(mut f, e.res, now, mut ring, mut rig) } else {
+                        let code = -e.res
+                        if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM { shut = now.ms + NO_ROOM_MS }
+                        if http.uring.accept_is_fatal(e.res, true) { fail std.sys.io_of(code, "accept") }
+                    }
+                }
+                TAG_ALARM => rig.alarms -= std.num.min(rig.alarms, 1u64),
+                TAG_BELL => {
+                    Crew.quiet()
+                    let _ = Crew.listen(mut ring, http.uring.user_data(TAG_BELL, 0, 0))
+                    for one in move Crew.collect() { if f.deliver(move one, now) is .Some(k) { attend(mut f, k, now, mut ring, mut rig) } }
+                }
+                TAG_WATCH => if f.watches(i, http.uring.gen(e.user_data)) is .Some(_) {
+                    f.end_wait(i, .Done, now)
+                    attend(mut f, i, now, mut ring, mut rig)
+                },
+                _ => {}
+            }
+        }
+        ring.commit_cq()
+        if seen >= MOST_RESULTS { rig.again.push(std.u64.MAX) }
+        while f.timers.pop_due(now.ms) is .Some(i) {
+            if f.ring_out(i, now) { attend(mut f, i, now, mut ring, mut rig) } else { part_with(mut f, i, now, mut ring) }
+        }
+    }
+}
+
+/// Lets the kernel take the next connections.
+priv fn open_doors(listener: std.os.Fd, f: Floor, mut ring: std.sys.Uring, mut rig: Rig) needs { std.sys.Net } {
+    for k in 0..DOORS {
+        if rig.doors >> k & 1 == 1 { continue }
+        if f.cfg.queue_at_cap && f.open + rig.doors.popcount() >= f.most { return }
+        let .Some(door) = std.sys.Net.native_fd(listener) else { return }
+        if !ring.push_accept(door, http.uring.user_data(TAG_LISTEN, 0, k)) { return }
+        rig.doors = rig.doors | 1u64 << k
+    }
+}
+
+priv fn welcome(mut f: Floor, raw: i32, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    if f.draining || f.open >= f.most { return close_raw(raw) }
+    let fd = std.os.from_raw(raw)
+    if std.sys.Net.native_fd(fd) is .Some(n) { ring.tune_tcp(n) }
+    let _ = std.os.into_raw(move fd)
+    let i = f.sit(raw, now)
+    attend(mut f, i, now, mut ring, mut rig)
+}
+
+/// The kernel read something, or found that it cannot.
+priv fn got_bytes(mut f: Floor, i: u64, e: std.sys.UringCqe, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    let known = i < f.seats.len() && f.seats[i].gen == http.uring.gen(e.user_data) && f.seats[i].fd >= 0
+    if (e.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
+        let buffer = (e.flags >> 16).to_u16()
+        if known && !f.seats[i].closing && e.res > 0 { ring.copy_buf_into(buffer, e.res.to_u32(), mut f.seats[i].conn.rx) }
+        ring.recycle_buf(buffer)
+    }
+    if !known { return }
+    if (e.flags & std.sys.URING_CQE_F_MORE) == 0 {
+        f.seats[i].recv_on = false
+        f.seats[i].recv_ends = false
+    }
+    if f.seats[i].closing { return end_seat(mut f, i) }
+    if e.res > 0 {
+        // Replies that are on their way go first. What comes after the last one is dropped.
+        if !(f.seats[i].conn.phase() is .Writing { keep: true, .. }) { f.answer(i, now) }
+    } else if e.res == 0 && f.unsent(i) && f.seats[i].held.len() == 0 {
+        // It has said all it wants, and still gets its replies.
+        f.seats[i].ended = true
+    } else if e.res == 0 || !(http.uring.is_transient_cqe(e.res) || e.res == http.uring.LINUX_ENOBUFS || e.res == http.uring.LINUX_ECANCELED) {
+        return part_with(mut f, i, now, mut ring)
+    }
+    attend(mut f, i, now, mut ring, mut rig)
+}
+
+priv fn did_send(mut f: Floor, i: u64, e: std.sys.UringCqe, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    let tx = ring.take_send_buf()
+    if i >= f.seats.len() || f.seats[i].gen != http.uring.gen(e.user_data) { return }
+    f.seats[i].send_on = false
+    if f.seats[i].closing { return end_seat(mut f, i) }
+    f.seats[i].sending = false
+    f.seats[i].conn.tx = move tx
+    if e.res > 0 {
+        http.wrote(mut f.seats[i].conn, e.res.to_u64(), f.cfg, now.ms)
+        if f.seats[i].held.len() > 0 { f.seats[i].due = now.ms + f.cfg.write_ms }
+    } else if !http.uring.is_transient_cqe(e.res) {
+        return part_with(mut f, i, now, mut ring)
+    }
+    attend(mut f, i, now, mut ring, mut rig)
+}
+
+/// Hands the ring what there is to do for a seat.
+priv fn attend(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    if i >= f.seats.len() { return }
+    if ring.sq_pending_count() > 440 { let _ = ring.submit_and_wait(0) }
+    f.look_on_ring(mut ring)
+    if f.seats[i].closing || f.seats[i].fd < 0 { return end_seat(mut f, i) }
+    let gen = f.seats[i].gen
+    let rounds: u64 = 0
+    while !f.seats[i].sending {
+        if f.unsent(i) {
+            let tx = std.mem.replace(mut f.seats[i].conn.tx, std.bytes.Bytes.new())
+            let fd = std.os.from_raw(f.seats[i].fd)
+            let pushed: std.sys.UringSendPush = match std.sys.Net.native_fd(fd) {
+                .Some(n) => ring.push_send(n, move tx, f.seats[i].conn.sent, http.uring.user_data(TAG_SEND, gen, i)),
+                .None => .Full { buf: move tx },
+            }
+            let _ = std.os.into_raw(move fd)
+            match move pushed {
+                .Queued => {
+                    f.seats[i].sending = true
+                    f.seats[i].send_on = true
+                }
+                .Empty { buf } | .Full { buf } => {
+                    f.seats[i].conn.tx = move buf
+                    rig.again.push(i)
+                }
+            }
+            break
+        }
+        let phase = f.seats[i].conn.phase()
+        if phase is .Closed { return part_with(mut f, i, now, mut ring) }
+        if f.seats[i].held.len() > 0 {
+            if f.seats[i].waiting { break }
+            f.run_on(i, now)
+            f.look_on_ring(mut ring)
+            if !f.unsent(i) { break }
+        } else if phase is .Reading { .. } && f.seats[i].conn.owed() && rounds == 0 {
+            rounds = 1
+            f.answer(i, now)
+        } else {
+            if f.seats[i].ended || f.draining && idle(f, i) { return part_with(mut f, i, now, mut ring) }
+            if phase is .Closing { .. } { shut_down(f.seats[i].fd) }
+            break
+        }
+    }
+    let ahead = f.seats[i].conn.rx.len() - f.seats[i].conn.at
+    let listens = if f.seats[i].held.len() > 0 { ahead < AHEAD } else { ahead < UNREAD || !f.unsent(i) }
+    if listens && !f.seats[i].recv_on && !f.seats[i].ended {
+        let fd = std.os.from_raw(f.seats[i].fd)
+        if std.sys.Net.native_fd(fd) is .Some(n) { f.seats[i].recv_on = ring.push_recv_mshot(n, http.uring.user_data(TAG_SEAT, gen, i)) }
+        let _ = std.os.into_raw(move fd)
+        if !f.seats[i].recv_on { rig.again.push(i) }
+    } else if !listens && f.seats[i].recv_on && !f.seats[i].recv_ends {
+        f.seats[i].recv_ends = ring.push_cancel_recv(http.uring.user_data(TAG_SEAT, gen, i), http.uring.user_data(TAG_CANCEL, 0, 0))
+    }
+    f.arm(i)
+}
+
+/// Starts and stops looking at sockets of the app.
+pub fn Floor.look_on_ring(mut f: Floor, mut ring: std.sys.Uring) needs { std.sys.Net } {
+    if f.unwatch.len() > 0 {
+        for one in std.mem.replace(mut f.unwatch, []) { let _ = ring.push_cancel_raw(http.uring.user_data(TAG_WATCH, one.2, one.0), http.uring.user_data(TAG_CANCEL, 0, 0)) }
+    }
+    if f.watch.len() == 0 { return }
+    for i in std.mem.replace(mut f.watch, []) {
+        let ticket = f.seats[i].held[0].ticket
+        if f.watches(i, ticket) is .Some(raw) {
+            let fd = std.os.from_raw(raw)
+            let ok = match std.sys.Net.native_fd(fd) { .Some(n) => ring.push_poll_mshot(n, http.uring.user_data(TAG_WATCH, ticket, i)), .None => false }
+            let _ = std.os.into_raw(move fd)
+            if !ok { f.hurry(i) }
+        }
+    }
+}
+
+/// Ends a connection. Its socket is closed when the ring is done with it.
+priv fn part_with(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    let _ = f.leave(i, now)
+    f.look_on_ring(mut ring)
+    if f.seats[i].fd >= 0 && !f.seats[i].closing {
+        f.seats[i].closing = true
+        if f.seats[i].recv_on && !f.seats[i].recv_ends {
+            f.seats[i].recv_ends = ring.push_cancel_recv(http.uring.user_data(TAG_SEAT, f.seats[i].gen, i), http.uring.user_data(TAG_CANCEL, 0, 0))
+        }
+        if f.seats[i].send_on || f.seats[i].recv_on && !f.seats[i].recv_ends {
+            let fd = std.os.from_raw(f.seats[i].fd)
+            if std.sys.Net.native_fd(fd) is .Some(n) { ring.shutdown_rdwr(n) }
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+    end_seat(mut f, i)
+}
+
+/// Closes the socket once the ring is done with it, and gives the seat back once its request is too.
+priv fn end_seat(mut f: Floor, i: u64) needs { std.sys.Net } {
+    if f.seats[i].closing {
+        if f.seats[i].recv_on || f.seats[i].send_on { return f.arm_or_not(i) }
+        close_raw(f.seats[i].fd)
+        f.seats[i].fd = -1
+        f.seats[i].closing = false
+    }
+    if f.seats[i].held.len() == 0 { f.clear(i) } else { f.arm(i) }
+}
+
+/// A seat that is about to go needs its timer only when its request goes on.
+pub fn Floor.arm_or_not(mut f: Floor, i: u64) { if f.seats[i].held.len() > 0 { f.arm(i) } else { f.timers.set(i, .None) } }

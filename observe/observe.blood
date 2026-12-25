@@ -11,7 +11,7 @@ pub struct AccessLogConfig {
 ///
 /// The query is left out, because secrets end up there. A path can hold some too, so give links that
 /// sign people in a query instead.
-pub layer AccessLog(move cfg: AccessLogConfig): http.App needs { http.App, exudate.Visit, std.Log, std.sys.Clock } {
+pub layer AccessLog(move cfg: AccessLogConfig): http.App needs { http.App, exudate.Visit, exudate.Waits, std.Log, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
@@ -19,8 +19,9 @@ pub layer AccessLog(move cfg: AccessLogConfig): http.App needs { http.App, exuda
         let method = http.method_name(req.method())
         let path = std.text.from_utf8_lossy(req.path())
         let route = route_name(req)
-        let from = std.sys.Clock.now()
+        let from = exudate.Waits.since(std.sys.Clock.now())
         let r = http.App.handle(mut req)
+        if exudate.Waits.parked() { return r }
         let level = if r.status >= 500 { std.log.Level.Error } else { std.log.Level.Info }
         if std.Log.enabled(level, cfg.target) {
             let took = std.sys.Clock.now() - from
@@ -48,7 +49,7 @@ pub struct MeasuredConfig {
 }
 
 /// Counts and times every request by method, route and status, and serves the numbers.
-pub layer Measured(move cfg: MeasuredConfig): http.App needs { http.App, Meters, std.sys.Clock } {
+pub layer Measured(move cfg: MeasuredConfig): http.App needs { http.App, exudate.Waits, Meters, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let wanted: [u8] = cfg.path
@@ -60,8 +61,9 @@ pub layer Measured(move cfg: MeasuredConfig): http.App needs { http.App, Meters,
         }
         let method = http.method_name(req.method())
         let route = route_name(req)
-        let from = std.sys.Clock.now()
+        let from = exudate.Waits.since(std.sys.Clock.now())
         let r = http.App.handle(mut req)
+        if exudate.Waits.parked() { return r }
         Meters.record(method, route, r.status, std.sys.Clock.now() - from)
         r
     }
@@ -95,19 +97,22 @@ pub struct TracedConfig {
 /// Makes a span of every request in `std.Log`, as a child of the caller's when it sends a W3C
 /// `traceparent`. What becomes of spans is up to the `std.Log` you provide: Blood's `log.otlp` sends
 /// them to an OpenTelemetry collector, `log.Stderr` prints them.
-pub layer Traced(move cfg: TracedConfig): http.App needs { http.App, Trace, std.Log } {
+///
+/// A request that waits has one span for each time it runs, the later ones below the first.
+pub layer Traced(move cfg: TracedConfig): http.App needs { http.App, exudate.Waits, Trace, std.Log } {
     let seen: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let parent = std.log.parse_traceparent(req.header("traceparent") ?? "")
+        let before = exudate.Waits.kept("trace")
+        let parent = std.log.parse_traceparent(before ?? req.header("traceparent") ?? "")
         let wanted = match parent {
             .Some(p) => p.is_sampled(),
-            .None => cfg.one_in <= 1 || seen.with { mut n =>
+            .None => !exudate.Waits.again() && (cfg.one_in <= 1 || seen.with { mut n =>
                 n = if n + 1 >= cfg.one_in { 0 } else { n + 1 }
                 n == 0
-            },
+            }),
         }
         if !wanted || !cfg.paths.cover(req.path()) {
             // What this request calls is told the same.
@@ -124,6 +129,12 @@ pub layer Traced(move cfg: TracedConfig): http.App needs { http.App, Trace, std.
         ])
         Trace.enter(match span.context() { .Some(c) => .Some(c), .None => parent })
         let r = http.App.handle(mut req)
+        if exudate.Waits.parked() {
+            if before is .None { exudate.Waits.keep("trace", traceparent()) }
+            Trace.enter(.None)
+            span.end_with(.Unset, [])
+            return r
+        }
         Trace.enter(.None)
         span.end_with(if r.status >= 500 { .Error } else { .Unset }, [.Uint("http.response.status_code", r.status.to_u64())])
         r

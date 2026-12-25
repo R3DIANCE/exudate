@@ -146,7 +146,7 @@ pub struct CachedConfig {
 /// `no-store` or `no-cache`, is not kept.
 ///
 /// `X-Cache` says whether it was a `HIT` or a `MISS`.
-pub layer Cached(move cfg: CachedConfig): http.App needs { http.App, ReplyCache, std.sys.Clock } {
+pub layer Cached(move cfg: CachedConfig): http.App needs { http.App, ReplyCache, Waits, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let plain = req.method() == .Get && cfg.paths.cover(req.path())
@@ -167,6 +167,7 @@ pub layer Cached(move cfg: CachedConfig): http.App needs { http.App, ReplyCache,
             return hit
         }
         let r = http.App.handle(mut req)
+        if Waits.parked() { return r }
         if shareable(r) { ReplyCache.put(target, variant, r.clone(), cfg.ttl * 1_000_000_000, now) }
         put(mut r, "X-Cache", "MISS")
         r
@@ -243,7 +244,7 @@ pub struct OnceConfig {
 /// first is running. A reply of 500 and above is not kept, so the client can try again.
 ///
 /// Keys belong to the caller. Place it before the sign-in layers in `provide`.
-pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, exudate.kit.OnceStore, std.sys.Clock } {
+pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, Waits, exudate.kit.OnceStore, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let applies = (req.method() == .Post || req.method() == .Patch) && cfg.paths.cover(req.path())
@@ -258,14 +259,21 @@ pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, exudate.
         let key = std.enc.hex_32(std.crypto.sha256("${who.len()}:$who$given"))
         let print = fingerprint(req)
         let now = now_secs()
-        let state = exudate.kit.OnceStore.begin(key, print, now + cfg.ttl, now) catch { _ => return problem(503, "Try again later.") }
+        // After a wait the key is taken by this very request.
+        let state = if Waits.kept(key) is .Some(_) { exudate.kit.OnceState.New } else {
+            exudate.kit.OnceStore.begin(key, print, now + cfg.ttl, now) catch { _ => return problem(503, "Try again later.") }
+        }
         match state {
             .Done(saved) => return restored(saved).with_added_header("Idempotent-Replayed", "true"),
             .Running => return problem(409, "The first request with this Idempotency-Key is still running."),
             .Other => return problem(422, "This Idempotency-Key was used for another request."),
-            .New => {}
+            .New => Waits.finish_alone(),
         }
         let r = http.App.handle(mut req)
+        if Waits.parked() {
+            Waits.keep(key, "")
+            return r
+        }
         if r.status >= 500 {
             exudate.kit.OnceStore.abandon(key) catch { _ => {} }
         } else {

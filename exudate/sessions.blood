@@ -112,7 +112,7 @@ priv fn SessionsConfig.cookie_line(c: SessionsConfig, value: str, age: u64) -> O
 priv fn SessionsConfig.expires(c: SessionsConfig, started: u64, now: u64) -> u64 { std.num.min(now + c.idle, started + c.longest) }
 
 /// Keeps [[Session]] in a `exudate.kit.SessionStore`, under 32 random bytes that only the cookie holds.
-pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session, exudate.kit.SessionStore, std.sys.Clock, std.sys.Random } {
+pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session, Waits, exudate.kit.SessionStore, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -136,6 +136,7 @@ pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session
         let _ = Session.swap(move state)
         let r = http.App.handle(mut req)
         let after = Session.swap(SessionState {})
+        if Waits.parked() { return r }
         let line = keep(cfg, move after, id, key, saved, known, now) catch { _ => return problem(503, "The session could not be stored.") }
         if line is .Some(cookie) {
             put(mut r, "Set-Cookie", cookie)
@@ -175,7 +176,7 @@ priv fn keep(cfg: SessionsConfig, move s: SessionState, id: str, key: str, saved
 /// Values may take about 2700 bytes, because browsers drop bigger cookies.
 ///
 /// `secrets` are at least 32 bytes each. The first one encrypts, the others still open older cookies.
-pub layer CookieSessions(move cfg: SessionsConfig, move secrets: Vec<str>): http.App needs { http.App, Session, std.sys.Clock, std.sys.Random } fails { exudate.kit.WeakSecret } {
+pub layer CookieSessions(move cfg: SessionsConfig, move secrets: Vec<str>): http.App needs { http.App, Session, Waits, std.sys.Clock, std.sys.Random } fails { exudate.kit.WeakSecret } {
     let sealer: exudate.kit.Sealer = exudate.kit.Sealer.new("session", secrets)?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
@@ -195,6 +196,7 @@ pub layer CookieSessions(move cfg: SessionsConfig, move secrets: Vec<str>): http
         let _ = Session.swap(move state)
         let r = http.App.handle(mut req)
         let after = Session.swap(SessionState {})
+        if Waits.parked() { return r }
         let line: Option<str> = .None
         if after.destroyed {
             if old.len() > 0 { line = cfg.cookie_line("", 0) }

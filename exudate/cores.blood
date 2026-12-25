@@ -55,14 +55,77 @@ priv fn one_copy(port: u16, shared: bool, options: http.ServeOptions, serve: |st
     serve(listener, options)
 }
 
-/// Serves the app around it on a listener from [[on_cores]].
-pub fn serve_listener(listener: std.os.Fd, options: http.ServeOptions) -> Result<(), ServeError> needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    try {
-        http.serve_on(listener, options, { _ => http.TickAction.Continue })?
-        .Ok(())
-    } catch {
-        std.sys.IoError { path, kind } => .Err(ServeError { message: "$path: $kind" }),
-        http.RouteConflict.Duplicate { path, .. } => .Err(ServeError { message: "two routes for $path" }),
-        _ => .Err(ServeError { message: "routes that nobody can tell apart" }),
+/// How the server hears from its connections.
+@derive(Eq, Show, Copy)
+pub enum System {
+    /// The faster one that works here.
+    Best,
+    /// epoll, kqueue, or what Windows has.
+    Poll,
+    /// io_uring of Linux. Where it is missing, the server does not start.
+    Ring,
+}
+
+pub struct ServeConfig {
+    /// How many requests may wait at once in one copy of the app. Those beyond get 503.
+    pub waiting: u64 = 10_000,
+    /// Milliseconds after which a request that still waits gets 504, all its waits together.
+    pub longest_ms: u64 = 30_000,
+    pub system: System = .Best,
+}
+
+/// Serves the app around it on a listener from [[on_cores]] or `http.listen`. Handlers can wait here
+/// without holding up others, see [[Waits]].
+pub fn serve_listener(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig = ServeConfig {}) -> Result<(), ServeError> needs { http.App, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    serve_until(listener, options, config, { _ => false })
+}
+
+/// The same, until `done` is true. It is asked every `tick_ms`, with the milliseconds of the clock. Then
+/// no new connections come in, and those that are busy have `drain_ms` to finish.
+pub fn serve_until(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, done: |u64| -> bool) -> Result<(), ServeError> needs { http.App, Waits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { Crew.None } { serve_here(listener, options, config, done) }
+}
+
+priv fn serve_here(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, done: |u64| -> bool) -> Result<(), ServeError> needs { http.App, Waits, Crew, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let mark = random_text(24) catch { _ => return .Err(ServeError { message: "no random bytes" }) }
+    provide { Watch(mark.clone()) } {
+        try {
+            let router = http.compile_app()?
+            let most: u64 = if options.max_conns == 0 { 10_000 } else { options.max_conns }
+            let f = Floor { router, cfg: options.config, most, waits: config.clone(), mark }
+            Waits.allow(config.waiting)
+            if config.system == .Ring {
+                if ring_loop(listener, options, mut f, done)? { .Ok(()) } else { .Err(ServeError { message: "no io_uring here" }) }
+            } else {
+                poll_loop(listener, options, mut f, done)?
+                .Ok(())
+            }
+        } catch {
+            std.sys.IoError { path, kind } => .Err(ServeError { message: "$path: $kind" }),
+            http.RouteConflict.Duplicate { path, .. } => .Err(ServeError { message: "two routes for $path" }),
+            _ => .Err(ServeError { message: "routes that nobody can tell apart" }),
+        }
+    }
+}
+
+pub struct WorkersConfig {
+    /// Threads for the jobs of this copy of the app. Blood runs about 250 waiting threads in one process.
+    pub threads: u64 = 8,
+    /// Jobs that may wait for a thread. Requests with more get 503.
+    pub queue: u64 = 1_000,
+}
+
+/// Like [[serve_until]], with threads beside it that do what handlers give to [[work]].
+pub fn serve_with_workers(listener: std.os.Fd, options: http.ServeOptions, config: ServeConfig, workers: WorkersConfig, done: |u64| -> bool) -> Result<(), ServeError>
+    needs { http.App, Waits, Worker, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let threads = std.num.max(workers.threads, 1u64)
+    provide { Crew.Live(workers.queue) } {
+        scope {
+            let crew = fork { std.tasks.for_n_bounded(threads, threads, { _ => do_jobs() }) }
+            let r = serve_here(listener, options, config, done)
+            Crew.stop()
+            let _ = crew.join_ok()
+            r
+        }
     }
 }

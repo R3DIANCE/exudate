@@ -40,7 +40,7 @@ test "every request is logged, without its query" {
 
 test "requests are counted by route" {
     provide {
-        std.sys.Host, exudate.observe.Trace.Live, ApiLive, Api.Http.App,
+        std.sys.Host, exudate.Visit.Live, exudate.observe.Trace.Live, ApiLive, Api.Http.App,
         exudate.observe.Meters.Live("app"), exudate.observe.Measured(exudate.observe.MeasuredConfig { token: "t0k" }),
     } {
         for i in 0..5u64 { let _ = http.call(.Get, "/users/$i") }
@@ -91,7 +91,7 @@ test "labels without end do not fill the memory, and known ones cost no allocati
 test "a request continues the trace of its caller" {
     let ring = log.Ring.Buffer.new(16)
     defer ring.close()
-    provide { std.sys.Host, std.Log.Null, log.Ring(ring), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig {}) } {
+    provide { std.sys.Host, exudate.Visit.Live, std.Log.Null, log.Ring(ring), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig {}) } {
         let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
         let r = http.call(.Get, "/users/7", "traceparent: 00-$trace-00f067aa0ba902b7-01\r\n")
         let passed_on = std.log.parse_traceparent(std.text.from_utf8_lossy(r.body.as_bytes()))
@@ -114,7 +114,7 @@ priv fn must_span(raw: u64) -> std.log.SpanId { std.log.SpanId.from_u64(raw) ?? 
 test "a trace that is not recorded stays so, and one_in thins out the others" {
     let ring = log.Ring.Buffer.new(64)
     defer ring.close()
-    provide { std.sys.Host, std.Log.Null, log.Ring(ring), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig { one_in: 4 }) } {
+    provide { std.sys.Host, exudate.Visit.Live, std.Log.Null, log.Ring(ring), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig { one_in: 4 }) } {
         let quiet = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
         let r = http.call(.Get, "/users/7", "traceparent: $quiet\r\n")
         assert std.text.from_utf8_lossy(r.body.as_bytes()) == quiet && ring.len() == 0
@@ -135,7 +135,7 @@ test "spans go to an OpenTelemetry collector through log.otlp" {
     provide { std.sys.Host, std.Log.Null, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/traces", 200, "")
         http.ClientStubCtrl.on_post("/v1/logs", 200, "")
-        provide { log.otlp.Exporter(queue, .Info), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig {}) } {
+        provide { exudate.Visit.Live, log.otlp.Exporter(queue, .Info), exudate.observe.Trace.Live, ApiLive, Api.Http.App, exudate.observe.Traced(exudate.observe.TracedConfig {}) } {
             let _ = http.call(.Get, "/users/7")
         }
         assert log.otlp.drain_once(queue, config) == 1

@@ -1,0 +1,308 @@
+namespace exudate_tests
+
+/// How often things ran, seen from all threads.
+shareable service Tally {
+    fn add(what: str)
+    fn of(what: str) -> u64
+    fn all() -> str
+    fn forget()
+}
+
+layer Tally.Live: Tally {
+    let marks: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn add(what: str) { marks.with { mut m => m.push(what.clone()) } }
+    fn of(what: str) -> u64 { marks.with { m => m.count({ x => x == what }) } }
+    fn all() -> str { marks.with { m => std.text.join(m, ",") } }
+    fn forget() { marks.with { mut m => m.clear() } }
+}
+
+@derive(http.Api)
+service Slow {
+    @http.get(path: "/fast/{n}")
+    fn fast(n: u64) -> str
+    @http.get(path: "/nap/{ms}")
+    fn nap(ms: u64) -> str fails { exudate.WaitError }
+    @http.get(path: "/naps/{n}")
+    fn naps(n: u64) -> str fails { exudate.WaitError }
+    @http.post(path: "/echo")
+    @http.body(note)
+    fn echo(note: NewNote) -> NewNote fails { exudate.WaitError }
+    @http.get(path: "/work/{name}")
+    fn job(name: str) -> str fails { exudate.WaitError }
+    @http.get(path: "/three")
+    fn three() -> str fails { exudate.WaitError }
+    @http.get(path: "/fickle")
+    fn fickle() -> str fails { exudate.WaitError }
+    @http.get(path: "/big/{kb}")
+    fn big(kb: u64) -> str fails { exudate.WaitError }
+    @http.post(path: "/pay")
+    @http.body(note)
+    fn pay(note: NewNote) -> str fails { exudate.WaitError }
+}
+
+layer SlowLive: Slow needs { exudate.Waits, Tally } {
+    fn fast(n: u64) -> str { "f$n" }
+    fn nap(ms: u64) -> str fails { exudate.WaitError } {
+        exudate.sleep(std.time.millis(ms.to_i64())) catch { e => {
+            if e != .Parked { Tally.add("$e") }
+            fail e
+        } }
+        "n$ms"
+    }
+    fn naps(n: u64) -> str fails { exudate.WaitError } {
+        Tally.add("run")
+        for _ in 0..n { exudate.sleep(std.time.millis(5))? }
+        "slept $n"
+    }
+    fn echo(note: NewNote) -> NewNote fails { exudate.WaitError } {
+        exudate.sleep(std.time.millis(10))?
+        exudate.sleep(std.time.millis(10))?
+        NewNote { text: note.text.clone() }
+    }
+    fn job(name: str) -> str fails { exudate.WaitError } { exudate.work(name, "x")? }
+    fn three() -> str fails { exudate.WaitError } {
+        std.text.join(exudate.work_all([exudate.Job { name: "slow", input: "1" }, exudate.Job { name: "slow", input: "2" }, exudate.Job { name: "slow", input: "3" }])?, "+")
+    }
+    fn fickle() -> str fails { exudate.WaitError } {
+        Tally.add("fickle")
+        exudate.sleep(std.time.millis(Tally.of("fickle").to_i64()))?
+        "never"
+    }
+    fn big(kb: u64) -> str fails { exudate.WaitError } {
+        exudate.sleep(std.time.millis(1))?
+        "0123456789abcdef".repeat(kb * 64)
+    }
+    fn pay(note: NewNote) -> str fails { exudate.WaitError } {
+        let r = exudate.work("slow", note.text)?
+        Tally.add("paid")
+        r
+    }
+}
+
+layer Hands: exudate.Worker needs { Tally, std.sys.Clock } {
+    fn run(job: exudate.Job) -> Result<str, str> {
+        Tally.add("${job.name}${job.input}")
+        match job.name {
+            "slow" => {
+                std.sys.Clock.sleep(std.time.millis(100))
+                .Ok("did ${job.input}")
+            }
+            "bad" => .Err("a secret reason"),
+            _ => .Ok("ok"),
+        }
+    }
+}
+
+/// Sends `text` on a connection of its own and returns all that comes back until it is closed.
+fn talk(port: u16, text: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, text)?
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+    } catch { _ => {} }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Sends `text` and hangs up after a while without reading.
+fn vanish(port: u16, text: str, after_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, text)?
+        std.sys.Clock.sleep(std.time.millis(after_ms))
+    } catch { _ => {} }
+}
+
+fn ask_for(path: str) -> str { "GET $path HTTP/1.1\r\nHost: a\r\n\r\n" }
+fn last_for(path: str) -> str { "GET $path HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" }
+
+/// The bodies of the replies in `text`, in their order, with the status where it is not 200.
+fn bodies(text: str) -> str {
+    let out: Vec<str> = []
+    for part in text.split("HTTP/1.1 ") {
+        if part.len() == 0 { continue }
+        let status = part[..3].clone()
+        let cut = std.text.find(part, "\r\n\r\n") ?? 0
+        let body = part[cut + 4..].clone()
+        out.push(if status == "200" { body } else { "$status" })
+    }
+    std.text.join(out, " ")
+}
+
+/// Tests run on another thread than the server, where `assert` is not allowed: they collect what is wrong.
+fn same(mut wrong: Vec<str>, got: str, want: str) { if got != want { wrong.push("${got[..std.num.min(got.len(), 300)]} instead of ${want[..std.num.min(want.len(), 300)]}") } }
+fn yes(mut wrong: Vec<str>, ok: bool, what: str) { if !ok { wrong.push(what.clone()) } }
+
+/// Serves [[Slow]] while `client` runs, with everything that waiting has to do with: once on each way this
+/// system has.
+fn with_slow(config: exudate.ServeConfig, workers: u64, client: |u16| -> Vec<str> from {}) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Tally } fails { std.sys.IoError } {
+    with_options(http.ServeOptions { tick_ms: .Some(5), drain_ms: 1_000 }, config, workers, client)?
+}
+
+fn with_options(options: http.ServeOptions, config: exudate.ServeConfig, workers: u64, client: |u16| -> Vec<str> from {}) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Tally } fails { std.sys.IoError } {
+    let all = with_system(.Poll, options, config, workers, client)?
+    if std.os.linux() { for w in with_system(.Ring, options, config, workers, client)? { all.push("ring: $w") } }
+    all
+}
+
+fn with_system(system: exudate.System, options: http.ServeOptions, given: exudate.ServeConfig, workers: u64, client: |u16| -> Vec<str> from {}) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Tally } fails { std.sys.IoError } {
+    Tally.forget()
+    let config = exudate.ServeConfig { waiting: given.waiting, longest_ms: given.longest_ms, system }
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let rate = exudate.kit.Rate.per_hour(1)
+    scope {
+        let other = fork {
+            defer done.store(true, .Release)
+            client(port)
+        }
+        let r: Result<(), exudate.ServeError> = try { provide {
+            exudate.Visit.Live, SlowLive, Slow.Http.App,
+            exudate.MemoryOnce(100), exudate.Once(exudate.OnceConfig {}),
+            exudate.Limit(exudate.LimitConfig { rate, burst: 2, paths: exudate.Paths { only: ["/naps"] } }),
+            exudate.Requests(exudate.RequestsConfig {}),
+        } {
+            if workers > 0 {
+                provide { Hands } { exudate.serve_with_workers(listener, options, config, exudate.WorkersConfig { threads: workers }, { _ => done.load(.Acquire) }) }
+            } else {
+                exudate.serve_until(listener, options, config, { _ => done.load(.Acquire) })
+            }
+        } } catch { _ => .Err(exudate.ServeError { message: "a layer did not start" }) }
+        let wrong = other.join_ok()
+        if r is .Err(e) { wrong.push(e.message) }
+        for w in wrong { std.sys.Stdio.eprintln("$system: $w") }
+        wrong
+    }
+}
+
+test "requests that wait do not hold up the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let from = std.sys.Clock.now()
+            let all: Vec<bool> = std.tasks.for_n_bounded(40, 40, { i =>
+                let ms = 100 + i * 5
+                let start = std.sys.Clock.now()
+                let got = bodies(talk(port, last_for("/nap/$ms")))
+                got == "n$ms" && std.sys.Clock.now() - start >= ms * 1_000_000
+            })
+            yes(mut wrong, all.all({ x => x }), "all.all({ x => x })")
+            // One after the other they take 8 seconds.
+            yes(mut wrong, std.sys.Clock.now() - from < 4_000_000_000, "std.sys.Clock.now() - from < 4_000_000_000")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "replies keep the order of the requests on a connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let all = "${ask_for("/fast/1")}${ask_for("/nap/60")}${ask_for("/fast/2")}${ask_for("/nap/0")}${ask_for("/nap/5")}${ask_for("/none")}${last_for("/fast/3")}"
+            same(mut wrong, bodies(talk(port, all)), "f1 n60 f2 n0 n5 404 f3")
+            // What comes behind a broken request is not answered.
+            let broken = "${ask_for("/nap/20")}${ask_for("/fast/1")}GET /fast/2 HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n${ask_for("/fast/3")}"
+            same(mut wrong, bodies(talk(port, broken)), "n20 f1 400")
+            // Neither is anything behind a request that closes.
+            same(mut wrong, bodies(talk(port, "${last_for("/nap/20")}${ask_for("/fast/3")}")), "n20")
+            same(mut wrong, bodies(talk(port, "${ask_for("/nap/20")}OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n${last_for("/nap/1")}")), "n20 204 n1")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "a request comes back whole after it waited" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            let body = "{\"text\":\"${"milk ".repeat(4_000)}\"}"
+            let post = "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+            same(mut wrong, bodies(talk(port, "$post$post${last_for("/fast/1")}")), "$body $body f1")
+            let chunked = "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n{\"text\":\r\n6\r\n\"milk\"\r\n1\r\n}\r\n0\r\n\r\n"
+            same(mut wrong, bodies(talk(port, chunked)), "{\"text\":\"milk\"}")
+            let head = talk(port, "HEAD /nap/5 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            yes(mut wrong, head.starts_with("HTTP/1.1 200") && head.contains("Content-Length: 2\r\n") && head.ends_with("\r\n\r\n"), "head.starts_with('HTTP/1.1 200') && head.contains('Content-Length: 2'r'n') && head.ends_with(''r'n'r'n')")
+            yes(mut wrong, !head.contains("X-Wait"), "!head.contains('X-Wait')")
+            let big = talk(port, "${ask_for("/big/900")}${last_for("/big/3")}")
+            yes(mut wrong, big.len() > 903 * 1024 && big.ends_with("0123456789abcdef"), "big.len() > 903 * 1024 && big.ends_with('0123456789abcdef')")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "a request that waits is counted once and keeps its id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            // Two requests fit into the limit. Each runs four times.
+            same(mut wrong, bodies(talk(port, "${ask_for("/naps/3")}${last_for("/naps/3")}")), "slept 3 slept 3")
+            yes(mut wrong, Tally.of("run") == 8, "Tally.of('run') == 8")
+            same(mut wrong, bodies(talk(port, last_for("/naps/3"))), "429")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "jobs run on other threads, once each" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 4, { port =>
+            let wrong: Vec<str> = []
+            let from = std.sys.Clock.now()
+            same(mut wrong, bodies(talk(port, "${ask_for("/three")}${last_for("/work/good")}")), "did 1+did 2+did 3 ok")
+            yes(mut wrong, std.sys.Clock.now() - from < 290_000_000, "std.sys.Clock.now() - from < 290_000_000")
+            for n in ["slow1", "slow2", "slow3", "goodx"] { yes(mut wrong, Tally.of(n) == 1, n) }
+            let bad = talk(port, last_for("/work/bad"))
+            yes(mut wrong, bodies(bad) == "502" && !bad.contains("secret"), "bodies(bad) == '502' && !bad.contains('secret')")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "a wait can be refused, and can end without a result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig { waiting: 1, longest_ms: 150 }, 0, { port =>
+            let wrong: Vec<str> = []
+            same(mut wrong, bodies(talk(port, last_for("/work/good"))), "503")
+            same(mut wrong, bodies(talk(port, last_for("/fickle"))), "500")
+            scope {
+                let long = fork { bodies(talk(port, last_for("/nap/5000"))) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                same(mut wrong, bodies(talk(port, last_for("/nap/20"))), "503")
+                same(mut wrong, bodies(talk(port, last_for("/fast/1"))), "f1")
+                same(mut wrong, long.join_ok(), "504")
+            }
+            same(mut wrong, bodies(talk(port, last_for("/nap/20"))), "n20")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
+test "a client that leaves ends the wait, but not a payment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig { waiting: 1 }, 2, { port =>
+            let wrong: Vec<str> = []
+            vanish(port, "${ask_for("/nap/20000")}${ask_for("/nap/20000")}", 30)
+            std.sys.Clock.sleep(std.time.millis(50))
+            yes(mut wrong, Tally.all() == "WaitError.Gone" || Tally.all() == "Gone", "Tally.all() == 'WaitError.Gone' || Tally.all() == 'Gone'")
+            same(mut wrong, bodies(talk(port, last_for("/nap/1"))), "n1")
+            let pay = "POST /pay HTTP/1.1\r\nHost: a\r\nIdempotency-Key: k1\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"text\":\"7\"}"
+            vanish(port, pay, 30)
+            std.sys.Clock.sleep(std.time.millis(150))
+            yes(mut wrong, Tally.of("paid") == 1, "Tally.of('paid') == 1")
+            yes(mut wrong, talk(port, pay).contains("Idempotent-Replayed: true"), "talk(port, pay).contains('Idempotent-Replayed: true')")
+            yes(mut wrong, Tally.of("slow7") == 1, "Tally.of('slow7') == 1")
+            wrong
+        })?
+        assert wrong == []
+    }
+}

@@ -128,7 +128,7 @@ test "webhooks are signed, and a busy receiver is tried again" {
 }
 
 test "the test browser keeps cookies" {
-    provide { std.sys.Host, exudate.Session.Live, exudate.MemorySessions(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
+    provide { std.sys.Host, exudate.Visit.Live, exudate.Session.Live, exudate.MemorySessions(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
         let b = exudate.Browser.new()?
         let _ = b.get("/add")
         let _ = b.get("/add")

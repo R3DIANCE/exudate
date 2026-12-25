@@ -57,10 +57,10 @@ priv fn same(a: [u8], b: [u8]) -> bool { a.len > 0 && a == b }
 /// in their developer tools. Stack several with different names to see where the time goes.
 ///
 /// Leave it out where strangers could learn from the times.
-pub layer Timed(move name: str): http.App needs { http.App, std.sys.Clock } {
+pub layer Timed(move name: str): http.App needs { http.App, Waits, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        let from = std.sys.Clock.now()
+        let from = Waits.since(std.sys.Clock.now())
         let r = http.App.handle(mut req)
         let us = (std.sys.Clock.now() - from) / 1_000
         let rest = "${us % 1_000 + 1_000}"

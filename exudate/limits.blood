@@ -27,13 +27,13 @@ pub struct LimitConfig {
 /// gets its requests back evenly (GCRA): there is no moment at which twice the rate fits through.
 ///
 /// To count by [[Caller]], place it before the sign-in layers in `provide`.
-pub layer Limit(move cfg: LimitConfig): http.App needs { http.App, Visit, std.sys.Clock, std.sys.Random } fails { std.os.Errno, exudate.kit.BadRate } {
+pub layer Limit(move cfg: LimitConfig): http.App needs { http.App, Visit, Waits, std.sys.Clock, std.sys.Random } fails { std.os.Errno, exudate.kit.BadRate } {
     let counts: std.sync.Mutex<exudate.kit.Limiter> = limiter(cfg)?
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if cfg.paths.cover(req.path()) {
+        if cfg.paths.cover(req.path()) && !Waits.again() {
             let key = limit_key(cfg.by, req)
             let now = std.sys.Clock.now()
             let wait: Option<u64> = counts.with { mut c => c.take(key, now) }

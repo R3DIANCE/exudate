@@ -50,7 +50,7 @@ priv fn header_block(cfg: RequestsConfig) -> str {
 /// that it goes around everything else.
 ///
 /// Ids are UUIDv7: they sort by time. They are not secrets.
-pub layer Requests(move cfg: RequestsConfig): http.App needs { http.App, Visit, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+pub layer Requests(move cfg: RequestsConfig): http.App needs { http.App, Visit, Waits, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
     let salt: u64 = random_u64()?
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     // Put together once, so a reply gets its headers in one piece.
@@ -60,8 +60,8 @@ pub layer Requests(move cfg: RequestsConfig): http.App needs { http.App, Visit, 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let id = ""
-        if cfg.trust.len() > 0 && req.header(cfg.trust) is .Some(given) && is_plain_id(given) { id = given }
+        let id = Waits.kept("id") ?? ""
+        if id.len() == 0 && cfg.trust.len() > 0 && req.header(cfg.trust) is .Some(given) && is_plain_id(given) { id = given }
         if id.len() == 0 {
             let n = count.fetch_add(1, .Relaxed)
             let ms = std.time.wall_ns() / 1_000_000
@@ -73,6 +73,10 @@ pub layer Requests(move cfg: RequestsConfig): http.App needs { http.App, Visit, 
         Visit.begin(id.clone(), nonce.clone())
         let r = http.App.handle(mut req)
         Visit.begin("", "")
+        if Waits.parked() {
+            Waits.keep("id", id)
+            return r
+        }
         if nonces { r.headers.push(block.replace("{nonce}", nonce)) } else { r.headers.push(block) }
         put(mut r, "X-Request-Id", id)
         r

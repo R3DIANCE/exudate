@@ -43,7 +43,7 @@ pub service Arena {
     @http.body(body)
     fn sum_with(a: i64, b: i64, body: i64) -> str
     @http.get(path: "/delay/{ms}")
-    fn wait(ms: u64) -> str
+    fn wait(ms: u64) -> str fails { exudate.WaitError }
     @http.get(path: "/json/{count}")
     fn order(count: u64, m: Option<i64>) -> Order
     @http.post(path: "/json")
@@ -52,11 +52,11 @@ pub service Arena {
     fn turned(k: u64, body: std.json.Value) -> std.json.Value
 }
 
-pub layer Arena.Live(move items: Vec<Item>): Arena needs { std.sys.Clock } {
+pub layer Arena.Live(move items: Vec<Item>): Arena needs { exudate.Waits } {
     fn sum(a: i64, b: i64) -> str { "${a + b}" }
     fn sum_with(a: i64, b: i64, body: i64) -> str { "${a + b + body}" }
-    fn wait(ms: u64) -> str {
-        if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+    fn wait(ms: u64) -> str fails { exudate.WaitError } {
+        exudate.sleep(std.time.millis(ms.to_i64()))?
         "$ms"
     }
     fn order(count: u64, m: Option<i64>) -> Order {
@@ -104,15 +104,15 @@ fn dataset(path: str) -> Vec<Item> needs { std.sys.Fs } {
     std.json.decode_bytes<Vec<Item>>(text) catch { _ => [] }
 }
 
-fn serve(data: str, listener: std.os.Fd, options: http.ServeOptions) -> Result<(), exudate.ServeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    provide { Arena.Live(dataset(data)), Arena.Http.App, exudate.Compress(exudate.CompressConfig {}) } {
-        exudate.serve_listener(listener, options)
+fn serve(data: str, listener: std.os.Fd, options: http.ServeOptions) -> Result<(), exudate.ServeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    provide { exudate.Visit.Live, Arena.Live(dataset(data)), Arena.Http.App, exudate.Compress(exudate.CompressConfig {}) } {
+        exudate.serve_listener(listener, options, exudate.ServeConfig { waiting: 100_000 })
     }
 }
 
 /// The same service on Blood's `http` alone, to see what exudate's layers cost.
 fn serve_bare(data: str, listener: std.os.Fd, options: http.ServeOptions) -> Result<(), exudate.ServeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    provide { Arena.Live(dataset(data)), Arena.Http.App } {
+    provide { exudate.Worker.None, exudate.Waits.Inline, Arena.Live(dataset(data)), Arena.Http.App } {
         try {
             http.serve_on(listener, options, { _ => http.TickAction.Continue })?
             .Ok(())

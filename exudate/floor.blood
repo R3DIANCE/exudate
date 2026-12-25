@@ -1,0 +1,373 @@
+/// The connections of [[serve_listener]], and the requests on them that wait. What the system reports
+/// comes from one of the loops in `polling.blood` and `ring.blood`; reading and checking HTTP is left to
+/// `http.Conn`.
+namespace exudate
+
+/// Bytes a connection may send ahead while its request waits.
+priv const AHEAD: u64 = 65_536
+
+priv struct Seat {
+    fd: i32 = -1,
+    /// Changes whenever the seat is taken anew, so that late news for the last one are noticed.
+    gen: u64 = 1,
+    conn: http.Conn,
+    /// The request that waits, and those that came behind it on the same connection.
+    held: Vec<Held> = [],
+    waiting: bool = false,
+    /// Whether the connection goes on after the held ones.
+    keep: bool = true,
+    /// By when the client has to take what is written while requests are held.
+    due: u64 = 0,
+    /// What the loop waits for on the socket.
+    reading: bool = false,
+    writing: bool = false,
+    /// The ring has what is written, and `conn.tx` is empty until it gives it back.
+    sending: bool = false,
+    /// What the ring still works on for this socket. It is not closed before.
+    recv_on: bool = false,
+    recv_ends: bool = false,
+    send_on: bool = false,
+    closing: bool = false,
+    /// The client sends no more.
+    ended: bool = false,
+    empty: bool = false,
+}
+
+pub struct Floor {
+    seats: Vec<Seat> = [],
+    free: Vec<u64> = [],
+    open: u64 = 0,
+    parked: u64 = 0,
+    timers: http.TimerWheel = http.TimerWheel.new(),
+    router: http.Router,
+    cfg: http.Config,
+    most: u64,
+    waits: ServeConfig,
+    /// Seats whose request waits for a socket of the app, and those sockets that are done.
+    watch: Vec<u64> = [],
+    unwatch: Vec<(u64, i32, u64)> = [],
+    ticket: u64 = 0,
+    draining: bool = false,
+    /// Nothing is waited for any more.
+    over: bool = false,
+    /// How the place of a parked reply is found again in what was written.
+    mark: str,
+}
+
+/// Goes around the whole app. In place of a request that stopped to wait it writes a mark, and it keeps
+/// the requests behind it from running before their turn.
+priv layer Watch(mark: str): http.App needs { http.App, Waits } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if Waits.inside() { return http.App.handle(mut req) }
+        if Waits.holding() {
+            Waits.hold(held_from(req, Round {}))
+            return place_of(mark)
+        }
+        Waits.clear()
+        let r = http.App.handle(mut req)
+        if !Waits.parked() { return r }
+        let round = Waits.leave()
+        Waits.hold(held_from(req, move round))
+        place_of(mark)
+    }
+}
+
+priv fn place_of(mark: str) -> http.Response { http.Response.empty(200).with_header("X-Wait", mark) }
+
+priv fn span_end(s: std.bytes.Span) -> u64 { s.off.to_u64() + s.len.to_u64() }
+priv fn span_from(s: std.bytes.Span, from: u32) -> std.bytes.Span {
+    if s.off < from { std.bytes.Span { off: 0, len: 0 } } else { std.bytes.Span { off: s.off - from, len: s.len } }
+}
+
+/// A copy of the request that stays when its connection reads on.
+priv fn held_from(req: http.Request, move round: Round) -> Held {
+    let w = req.wire()
+    let from = w.head.target.off
+    let end = std.num.max(std.num.max(span_end(w.head.target), span_end(w.head.headers)), std.num.max(span_end(w.body), span_end(w.trailers)))
+    if end > req.rx.len() || from.to_u64() > end {
+        // The handler took the bytes of the request away.
+        return Held { round: move round, wire: w, rx: std.bytes.Bytes.new() }
+    }
+    let rx = std.bytes.Bytes.with_capacity(end - from.to_u64())
+    rx.push_bytes(req.rx.view_range(from.to_u64(), end))
+    let head = w.head
+    head.target = span_from(head.target, from)
+    head.headers = span_from(head.headers, from)
+    head.authority = span_from(head.authority, from)
+    Held { round: move round, wire: http.WireRequest { head, body: span_from(w.body, from), trailers: span_from(w.trailers, from) }, rx }
+}
+
+/// A seat for a new connection.
+pub fn Floor.sit(mut f: Floor, fd: i32, now: http.Now) -> u64 {
+    f.open += 1
+    let i = f.seats.len()
+    if f.free.try_pop() is .Some(old) {
+        i = old
+        f.seats[i].conn = http.Conn.open(f.cfg, now.ms)
+        f.seats[i].fd = fd
+        f.seats[i].keep = true
+        f.seats[i].empty = false
+    } else {
+        f.seats.push(Seat { fd, conn: http.Conn.open(f.cfg, now.ms) })
+    }
+    i
+}
+
+/// Gives a seat back. Its socket is closed already.
+pub fn Floor.clear(mut f: Floor, i: u64) {
+    if f.seats[i].empty { return }
+    f.seats[i].empty = true
+    f.seats[i].ended = false
+    f.timers.set(i, .None)
+    f.seats[i].conn = http.Conn.open(f.cfg, 0)
+    f.seats[i].held = []
+    f.seats[i].waiting = false
+    f.seats[i].reading = false
+    f.seats[i].writing = false
+    f.seats[i].sending = false
+    f.seats[i].recv_ends = false
+    f.seats[i].fd = -1
+    f.seats[i].gen = if f.seats[i].gen >= http.uring.GEN_MASK { 1 } else { f.seats[i].gen + 1 }
+    f.free.push(i)
+    f.open -= 1
+}
+
+/// Something is written that the client has not got yet.
+pub fn Floor.unsent(f: Floor, i: u64) -> bool { f.seats[i].sending || f.seats[i].conn.tx.len() > f.seats[i].conn.sent }
+
+/// Whether more may be read from the client now.
+pub fn Floor.listens(f: Floor, i: u64) -> bool {
+    if f.seats[i].held.len() > 0 { return f.seats[i].conn.rx.len() - f.seats[i].conn.at < AHEAD }
+    match f.seats[i].conn.phase() { .Reading { .. } | .Closing { .. } => true, _ => false }
+}
+
+/// Answers the whole requests that have arrived.
+pub fn Floor.answer(mut f: Floor, i: u64, now: http.Now) needs { http.App, Waits, Crew, std.sys.Clock } {
+    if f.seats[i].held.len() > 0 { return }
+    if f.draining { http.received_service_closing(mut f.seats[i].conn, f.router, f.cfg, now) } else { http.received_service(mut f.seats[i].conn, f.router, f.cfg, now) }
+    if !Waits.holding() { return }
+    f.part(i, Waits.take_held(), now)
+    f.run_on(i, now)
+}
+
+/// Takes the marks out of what was written, and remembers what stood between them.
+pub fn Floor.part(mut f: Floor, i: u64, move held: Vec<Held>, now: http.Now) {
+    let keep = f.seats[i].conn.phase() is .Writing { keep: true, .. }
+    let tx = std.mem.replace(mut f.seats[i].conn.tx, std.bytes.Bytes.new())
+    let from: u64 = 0
+    let first: u64 = 0
+    let end = tx.len()
+    for k in 0..held.len() {
+        let at = std.bytes.find(tx.view_of(), from, end, f.mark)
+        let start = std.bytes.rfind(tx.view_range(from, at), b"HTTP/1.1 ") ?? 0
+        if k == 0 { first = start } else { held[k - 1].after.push_bytes(tx.view_range(from, from + start)) }
+        from = std.num.min(std.bytes.find(tx.view_of(), at, end, b"\r\n\r\n") + 4, end)
+    }
+    if held.len() > 0 { held[held.len() - 1].after.push_bytes(tx.view_range(from, end)) }
+    tx.truncate(first)
+    if tx.len() > f.seats[i].conn.sent {
+        f.seats[i].conn.tx = move tx
+        f.seats[i].due = now.ms + f.cfg.write_ms
+    } else {
+        f.seats[i].conn.sent = 0
+    }
+    f.seats[i].conn.set_phase(.Upgraded)
+    f.seats[i].keep = keep
+    f.seats[i].held = move held
+}
+
+/// Runs the held requests of a seat in their order until one waits. It does nothing while earlier
+/// replies are on their way.
+pub fn Floor.run_on(mut f: Floor, i: u64, now: http.Now) needs { http.App, Waits, Crew, std.sys.Clock } {
+    if f.seats[i].waiting || f.unsent(i) || f.seats[i].held.len() == 0 { return }
+    while f.seats[i].held.len() > 0 && f.seats[i].conn.tx.len() < http.PIPE_CAP {
+        if f.seats[i].held[0].round.ask is .Some(_) {
+            if f.seats[i].held[0].got is .None { f.begin_wait(i) }
+            if f.seats[i].waiting { break }
+            f.seats[i].held[0].next_run()
+        }
+        f.run_first(i, now)
+    }
+    if f.seats[i].held.len() > 0 {
+        f.seats[i].due = now.ms + f.cfg.write_ms
+    } else {
+        f.seats[i].conn.set_phase(.Writing { keep: f.seats[i].keep, until_ms: now.ms + f.cfg.write_ms })
+    }
+}
+
+/// Puts the answer of the last wait where the next run finds it.
+pub fn Held.next_run(mut h: Held) {
+    let got = std.mem.replace(mut h.got, .None) ?? Waited.Refused
+    if std.mem.replace(mut h.round.ask, .None) is .Some(ask) { h.round.past.push(Past { mark: ask.mark, got: move got }) }
+    h.round.at = 0
+    h.round.runs += 1
+}
+
+pub fn Floor.run_first(mut f: Floor, i: u64, now: http.Now) needs { http.App, Waits } {
+    let start = f.seats[i].conn.tx.len()
+    let wire = f.seats[i].held[0].wire
+    if f.draining && f.seats[i].held.len() == 1 { wire.head.keep_alive = false }
+    let rx = std.mem.replace(mut f.seats[i].held[0].rx, std.bytes.Bytes.new())
+    let close = true
+    if rx.len() == 0 {
+        http.write_response(mut f.seats[i].conn.tx, problem(500, ""), now.date, true, .Full)
+    } else {
+        let req = http.Request.from_wire(wire, move rx)
+        Waits.enter(std.mem.replace(mut f.seats[i].held[0].round, Round {}))
+        close = http.response_service(f.router, mut req, now.date, mut f.seats[i].conn.tx)
+        let round = Waits.leave()
+        if round.ask is .Some(_) {
+            f.seats[i].conn.tx.truncate(start)
+            f.seats[i].held[0].round = move round
+            f.seats[i].held[0].rx = req.into_rx()
+            return
+        }
+    }
+    let Held { after, .. } = f.seats[i].held.try_remove(0) ?? return
+    f.seats[i].conn.tx.push_bytes(after.view_of())
+    if close {
+        f.seats[i].held = []
+        f.seats[i].keep = false
+    }
+}
+
+/// Sets out what the first held request waits for.
+pub fn Floor.begin_wait(mut f: Floor, i: u64) needs { Waits, Crew, std.sys.Clock } {
+    let what: Wait = match f.seats[i].held[0].round.ask { .Some(ask) => ask.wait.clone(), .None => return }
+    let now = std.sys.Clock.now()
+    if f.seats[i].held[0].round.since == 0 { f.seats[i].held[0].round.since = now }
+    let last = f.seats[i].held[0].round.since + f.waits.longest_ms * 1_000_000
+    let due = last
+    f.seats[i].held[0].good = false
+    match what {
+        .Sleep { ns } => {
+            due = std.u64.saturating_add(now, ns)
+            f.seats[i].held[0].good = due <= last
+        }
+        .Readable { ns, .. } => {
+            due = std.u64.saturating_add(now, ns)
+            f.ticket += 1
+            f.seats[i].held[0].ticket = f.ticket
+            f.watch.push(i)
+        }
+        .Work { jobs } => {
+            f.ticket += 1
+            let all: Vec<Errand> = []
+            for k in 0..jobs.len() { all.push(Errand { slot: i, ticket: f.ticket, place: k, job: Job { name: jobs[k].name.clone(), input: jobs[k].input.clone() } }) }
+            if !Crew.ask(move all) {
+                f.seats[i].held[0].got = .Some(.Refused)
+                return
+            }
+            f.seats[i].held[0].ticket = f.ticket
+            f.seats[i].held[0].missing = jobs.len()
+            f.seats[i].held[0].results = [Result<str, str>.Err("") for _ in 0..jobs.len()]
+        }
+    }
+    f.seats[i].held[0].due = std.num.min(due, last)
+    f.seats[i].waiting = true
+    f.parked += 1
+    Waits.allow(f.waits.waiting - std.num.min(f.waits.waiting, f.parked))
+}
+
+/// The wait of a seat is over. The request runs again.
+pub fn Floor.end_wait(mut f: Floor, i: u64, move got: Waited, now: http.Now) needs { http.App, Waits, Crew, std.sys.Clock } {
+    if !f.seats[i].waiting { return }
+    f.seats[i].waiting = false
+    f.parked -= 1
+    Waits.allow(f.waits.waiting - std.num.min(f.waits.waiting, f.parked))
+    let ticket = f.seats[i].held[0].ticket
+    if ticket > 0 {
+        if f.seats[i].held[0].missing > 0 { Crew.forget(ticket) }
+        f.seats[i].held[0].ticket = 0
+    }
+    if f.seats[i].held[0].round.ask is .Some(ask) && (ask.wait is .Readable { fd, .. }) { f.unwatch.push((i, fd, ticket)) }
+    f.seats[i].held[0].got = .Some(move got)
+    f.run_on(i, now)
+}
+
+/// A result from the crew. Gives the seat when that was the last one it waited for.
+pub fn Floor.deliver(mut f: Floor, move done: Finished, now: http.Now) -> Option<u64> needs { http.App, Waits, Crew, std.sys.Clock } {
+    let i = done.slot
+    if i >= f.seats.len() || !f.seats[i].waiting || f.seats[i].held[0].ticket != done.ticket { return .None }
+    f.seats[i].held[0].results[done.place] = done.result
+    f.seats[i].held[0].missing -= 1
+    if f.seats[i].held[0].missing > 0 { return .None }
+    let all = std.mem.replace(mut f.seats[i].held[0].results, [])
+    f.end_wait(i, .Results(move all), now)
+    .Some(i)
+}
+
+/// The socket of the app that a seat waits for, if it is still the wait with this ticket.
+pub fn Floor.watches(f: Floor, i: u64, ticket: u64) -> Option<i32> {
+    if i >= f.seats.len() || !f.seats[i].waiting || f.seats[i].held[0].ticket & http.uring.GEN_MASK != ticket & http.uring.GEN_MASK { return .None }
+    match f.seats[i].held[0].round.ask { .Some(ask) => match ask.wait { .Readable { fd, .. } => .Some(fd), _ => .None }, .None => .None }
+}
+
+/// Ends the wait for a socket that cannot be watched. The handler finds out why when it uses it.
+pub fn Floor.hurry(mut f: Floor, i: u64) {
+    f.seats[i].held[0].due = 0
+    f.seats[i].held[0].good = true
+    f.arm(i)
+}
+
+/// Milliseconds, never before the moment meant.
+priv fn ms_after(ns: u64) -> u64 { ns / 1_000_000 + if ns % 1_000_000 > 0 { 1u64 } else { 0u64 } }
+
+/// Sets the timer of a seat to what comes first.
+pub fn Floor.arm(mut f: Floor, i: u64) {
+    let at: Option<u64> = if f.seats[i].held.len() == 0 { f.seats[i].conn.phase().deadline() } else { .None }
+    if f.seats[i].held.len() > 0 {
+        if f.unsent(i) { at = .Some(f.seats[i].due) }
+        if f.seats[i].waiting {
+            let over = ms_after(f.seats[i].held[0].due)
+            at = .Some(std.num.min(at ?? over, over))
+        }
+    }
+    f.timers.set(i, at)
+}
+
+/// The timer of a seat rang. False when the connection is at its end.
+pub fn Floor.ring_out(mut f: Floor, i: u64, now: http.Now) -> bool needs { http.App, Waits, Crew, std.sys.Clock } {
+    if f.seats[i].held.len() == 0 {
+        http.tick(mut f.seats[i].conn, f.cfg, now)
+        return !(f.seats[i].conn.phase() is .Closed)
+    }
+    if f.unsent(i) && now.ms >= f.seats[i].due { return false }
+    if f.seats[i].waiting && now.ms >= ms_after(f.seats[i].held[0].due) {
+        let got = if f.seats[i].held[0].good { Waited.Done } else { Waited.TimedOut }
+        f.end_wait(i, move got, now)
+    }
+    true
+}
+
+/// The client is gone. True when its request goes on without it and keeps the seat.
+///
+/// Otherwise a request that waits runs a last time, where its wait fails with [[WaitError.Gone]], so
+/// that the handler and the layers can finish what they began.
+pub fn Floor.leave(mut f: Floor, i: u64, now: http.Now) -> bool needs { http.App, Waits, Crew, std.sys.Clock } {
+    f.seats[i].conn.tx = std.bytes.Bytes.new()
+    f.seats[i].conn.sent = 0
+    f.seats[i].sending = false
+    f.seats[i].keep = false
+    if f.seats[i].held.len() > 0 && f.seats[i].held[0].round.runs + f.seats[i].held[0].round.past.len() == 0 && f.seats[i].held[0].round.ask is .None {
+        // It never began.
+        f.seats[i].held = []
+    }
+    f.seats[i].held.truncate(1)
+    if f.seats[i].held.len() > 0 {
+        if !f.over && f.seats[i].held[0].round.alone {
+            f.run_on(i, now)
+            f.seats[i].conn.tx = std.bytes.Bytes.new()
+            if f.seats[i].waiting { return true }
+        } else if f.seats[i].waiting {
+            f.end_wait(i, .Gone, now)
+        } else {
+            f.seats[i].held[0].got = .Some(.Gone)
+            f.run_on(i, now)
+        }
+    }
+    f.seats[i].held = []
+    f.seats[i].conn.hung_up()
+    false
+}
