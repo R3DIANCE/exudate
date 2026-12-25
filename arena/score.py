@@ -190,8 +190,9 @@ def local(arena, folder):
     known = [n for n in ranks if n in place]
     here = ranks_of({n: ranks[n]["score"] for n in known}); there = ranks_of({n: table[n]["score"] for n in known})
     n = len(known)
+    if n < 3: return
     print("### Compared with the published ranking\n")
-    if n > 1: print(f"Rank correlation (Spearman) over {n} published entries: {1 - 6 * sum((here[k] - there[k]) ** 2 for k in known) / (n * (n * n - 1)):.2f}")
+    print(f"Rank correlation (Spearman) over {n} published entries: {1 - 6 * sum((here[k] - there[k]) ** 2 for k in known) / (n * (n * n - 1)):.2f}")
     at = lambda score: 1 + sum(v["score"] > score for v in table.values())
     whole = lambda k, others: predict(ranks[k]["score"], [(ranks[o]["score"], table[o]["score"]) for o in others])
 
