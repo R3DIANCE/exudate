@@ -89,6 +89,19 @@ priv fn escaping(mut r: Report) {
         let g = cases[i].0.clone()
         let text = cases[i].1.clone()
         r.time(g, "replace, five passes", { => escape_by_replace(text).len() })
-        r.time(g, "html package, one pass", { => html.escape_attr(text).len() })
+        r.time(g, "exudate.kit, one pass", { => exudate.kit.escape_html(text).len() })
+        r.time(g, "html package, one pass (early)", { => html.escape_attr(text).len() })
     }
+}
+
+priv fn api_docs(mut r: Report) {
+    let g = "OpenAPI document, 40 routes"
+    let list: Vec<http.EndpointContract> = []
+    for i in 0..40u64 {
+        list.push(http.EndpointContract { operation: "op$i", method: .Get, path: "/things$i/{id}", status: 200, response_type: "Vec<app.Thing$i>" })
+    }
+    let cfg = exudate.ApiDocsConfig { title: "Things", contracts: [http.ApiContract { name: "Things", endpoints: move list }] }
+    let kept = exudate.openapi(cfg)
+    r.time(g, "written for each request", { => exudate.openapi(cfg).len() })
+    r.time(g, "written once, copied", { => kept.clone().len() })
 }

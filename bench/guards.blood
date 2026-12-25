@@ -2,11 +2,11 @@
 namespace bench
 
 /// One count per client and window.
-priv struct Window { counts: Map<str, (u64, u64)>, limit: u64, span: u64 }
+priv struct Window { counts: std.SecureMap<str, (u64, u64)>, limit: u64, span: u64 }
 
 priv fn Window.allow(mut w: Window, key: str, now: u64) -> bool {
     let start = now - now % w.span
-    match w.counts.index_of_opt(key) {
+    match w.counts.index_of_str_opt(key) {
         .Some(i) => {
             let v = w.counts.values_view_mut()
             if v[i].0 != start { v[i] = (start, 0u64) }
@@ -21,11 +21,11 @@ priv fn Window.allow(mut w: Window, key: str, now: u64) -> bool {
 }
 
 /// Counts of this window and the last, the last one weighted by how much of it still matters.
-priv struct Sliding { counts: Map<str, (u64, u64, u64)>, limit: u64, span: u64 }
+priv struct Sliding { counts: std.SecureMap<str, (u64, u64, u64)>, limit: u64, span: u64 }
 
 priv fn Sliding.allow(mut w: Sliding, key: str, now: u64) -> bool {
     let start = now - now % w.span
-    match w.counts.index_of_opt(key) {
+    match w.counts.index_of_str_opt(key) {
         .Some(i) => {
             let v = w.counts.values_view_mut()
             if v[i].0 != start {
@@ -48,14 +48,16 @@ priv fn limits(mut r: Report) {
     let g = "rate limit, 10000 clients"
     let ids: Vec<str> = []
     for i in 0..10000u64 { ids.push("10.${i / 65536}.${i / 256 % 256}.${i % 256}") }
-    let window = Window { counts: Map.new<str, (u64, u64)>(), limit: 100, span: 60_000_000_000 }
-    let sliding = Sliding { counts: Map.new<str, (u64, u64, u64)>(), limit: 100, span: 60_000_000_000 }
+    let window = Window { counts: std.SecureMap.with_key<str, (u64, u64)>(secret_key()), limit: 100, span: 60_000_000_000 }
+    let sliding = Sliding { counts: std.SecureMap.with_key<str, (u64, u64, u64)>(secret_key()), limit: 100, span: 60_000_000_000 }
     let cfg = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(100), burst: 100 }
+    let own = exudate.kit.Limiter.new(exudate.kit.Rate.per_minute(100), 100, 10_000, secret_key()) catch { _ => return }
     let gcra = ratelimit.KeyedLimiter.new<str>(cfg) catch { _ => return }
     for i in 0..10000u64 {
         let _ = window.allow(ids[i], 60_000_000_000)
         let _ = sliding.allow(ids[i], 60_000_000_000)
         let _ = gcra.allow(ids[i], 60_000_000_000) ?? false
+        let _ = own.take(ids[i], 60_000_000_000)
     }
     let now: u64 = 60_000_000_000
     let i: u64 = 0
@@ -70,45 +72,97 @@ priv fn limits(mut r: Report) {
         now += 1_000_000
         if sliding.allow(ids[i], now) { 1 } else { 0 }
     })
-    r.time(g, "GCRA, ratelimit package", { =>
+    r.time(g, "GCRA, exudate.kit", { =>
+        i = (i + 7919) % 10000
+        now += 1_000_000
+        if own.take(ids[i], now) is .None { 1 } else { 0 }
+    })
+    r.time(g, "GCRA, ratelimit package (early)", { =>
         i = (i + 7919) % 10000
         now += 1_000_000
         if gcra.allow(ids[i], now) ?? false { 1 } else { 0 }
     })
     // How much each lets through within 1 s around the edge of a window, limit 100 a minute.
-    let w2 = Window { counts: Map.new<str, (u64, u64)>(), limit: 100, span: 60_000_000_000 }
-    let s2 = Sliding { counts: Map.new<str, (u64, u64, u64)>(), limit: 100, span: 60_000_000_000 }
+    let w2 = Window { counts: std.SecureMap.with_key<str, (u64, u64)>(secret_key()), limit: 100, span: 60_000_000_000 }
+    let s2 = Sliding { counts: std.SecureMap.with_key<str, (u64, u64, u64)>(secret_key()), limit: 100, span: 60_000_000_000 }
     let g2 = ratelimit.KeyedLimiter.new<str>(cfg) catch { _ => return }
-    let passed = (0u64, 0u64, 0u64)
+    let o2 = exudate.kit.Limiter.new(exudate.kit.Rate.per_minute(100), 100, 10, secret_key()) catch { _ => return }
+    let passed = (0u64, 0u64, 0u64, 0u64)
     for k in 0..1000u64 {
         let t = 119_500_000_000 + k * 1_000_000
         if w2.allow("a", t) { passed.0 += 1 }
         if s2.allow("a", t) { passed.1 += 1 }
         if g2.allow("a", t) ?? false { passed.2 += 1 }
+        if o2.take("a", t) is .None { passed.3 += 1 }
     }
     let h = "let through in the second around a window edge, limit 100"
     r.note(h, "fixed window", passed.0)
     r.note(h, "sliding window", passed.1)
-    r.note(h, "GCRA, ratelimit package", passed.2)
+    r.note(h, "GCRA, exudate.kit", passed.3)
+    r.note(h, "GCRA, ratelimit package (early)", passed.2)
 }
 
 // Caches.
 
-/// Evicts the entry written longest ago.
-priv struct Oldest { map: Map<u64, u64>, ring: Vec<u64>, at: u64, cap: u64 }
+/// Drops the entry written longest ago.
+priv struct Oldest { map: std.SecureMap<str, u64>, ring: Vec<str>, at: u64, cap: u64 }
 
-priv fn Oldest.get(mut c: Oldest, key: u64) -> bool {
-    if c.map.contains(key) { return true }
+priv fn Oldest.get(mut c: Oldest, key: str) -> bool {
+    if c.map.contains_str(key) { return true }
     if c.ring.len() < c.cap {
-        c.ring.push(key)
+        c.ring.push(key.clone())
     } else {
         let _ = c.map.remove(c.ring[c.at])
-        c.ring[c.at] = key
+        c.ring[c.at] = key.clone()
         c.at = (c.at + 1) % c.cap
     }
-    c.map.insert(key, key)
+    c.map.insert(key.clone(), 1)
     false
 }
+
+/// Drops the entry unused for longest: a hit moves it to the front of a list.
+priv struct Recent { map: std.SecureMap<str, u32>, slots: Vec<RecentSlot>, newest: u32, oldest: u32, cap: u64 }
+priv struct RecentSlot { key: str, value: u64, newer: u32, older: u32 }
+priv const NOWHERE: u32 = 0xffff_ffff
+
+priv fn Recent.get(mut c: Recent, key: str) -> bool {
+    if c.map.index_of_str_opt(key) is .Some(at) {
+        let i = c.map.values_view()[at]
+        if i != c.newest {
+            c.unlink(i)
+            c.to_front(i)
+        }
+        return true
+    }
+    let i = c.oldest
+    if c.slots.len() < c.cap {
+        i = c.slots.len().to_u32()
+        c.slots.push(RecentSlot { key: key.clone(), value: 1, newer: NOWHERE, older: NOWHERE })
+    } else {
+        let _ = c.map.remove(c.slots[i.to_u64()].key)
+        c.unlink(i)
+        c.slots[i.to_u64()].key = key.clone()
+    }
+    c.to_front(i)
+    c.map.insert(key.clone(), i)
+    false
+}
+
+priv fn Recent.unlink(mut c: Recent, i: u32) {
+    let newer = c.slots[i.to_u64()].newer
+    let older = c.slots[i.to_u64()].older
+    if newer == NOWHERE { c.newest = older } else { c.slots[newer.to_u64()].older = older }
+    if older == NOWHERE { c.oldest = newer } else { c.slots[older.to_u64()].newer = newer }
+}
+
+priv fn Recent.to_front(mut c: Recent, i: u32) {
+    c.slots[i.to_u64()].newer = NOWHERE
+    c.slots[i.to_u64()].older = c.newest
+    if c.newest == NOWHERE { c.oldest = i } else { c.slots[c.newest.to_u64()].newer = i }
+    c.newest = i
+}
+
+priv fn secret_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([3u8; 16]) }
 
 /// Keys with a Zipf-like skew: a few are asked for all the time, most hardly ever.
 priv fn skewed(n: u64, span: u64) -> Vec<u64> {
@@ -135,37 +189,79 @@ priv fn skewed(n: u64, span: u64) -> Vec<u64> {
 
 priv fn caches(mut r: Report) {
     let g = "cache, 1000 entries, skewed keys"
-    let keys = skewed(200000, 20000)
-    let oldest = Oldest { map: Map.new<u64, u64>(), ring: [], at: 0, cap: 1000 }
-    let lru = cache.Cache.new<u64, u64>(cache.Config { max_entries: 1000 }) catch { _ => return }
-    let tiny = cache.Cache.new<u64, u64>(cache.Config { max_entries: 1000, policy: .TinyLfu }) catch { _ => return }
-    let hits = (0u64, 0u64, 0u64)
+    let keys: Vec<str> = []
+    for k in skewed(200000, 20000) { keys.push("/posts/$k") }
+    let oldest = Oldest { map: std.SecureMap.with_key<str, u64>(secret_key()), ring: [], at: 0, cap: 1000 }
+    let recent = Recent { map: std.SecureMap.with_key<str, u32>(secret_key()), slots: [], newest: NOWHERE, oldest: NOWHERE, cap: 1000 }
+    let sieve = exudate.kit.Cache.new<u64>(1000, secret_key())
+    let lru = cache.Cache.new<str, u64>(cache.Config { max_entries: 1000 }) catch { _ => return }
+    let tiny = cache.Cache.new<str, u64>(cache.Config { max_entries: 1000, policy: .TinyLfu }) catch { _ => return }
+    let hits = (0u64, 0u64, 0u64, 0u64, 0u64)
     for i in 0..keys.len() {
-        let k = keys[i]
-        if oldest.get(k) { hits.0 += 1 }
-        if lru.get(k) is .Some(_) { hits.1 += 1 } else { let _ = lru.put(k, k) }
-        if tiny.get(k) is .Some(_) { hits.2 += 1 } else { let _ = tiny.put(k, k) }
+        if oldest.get(keys[i]) { hits.0 += 1 }
+        if recent.get(keys[i]) { hits.1 += 1 }
+        if sieve_get(mut sieve, keys[i]) { hits.2 += 1 }
+        if lru.get(keys[i]) is .Some(_) { hits.3 += 1 } else { let _ = lru.put(keys[i].clone(), 1) }
+        if tiny.get(keys[i]) is .Some(_) { hits.4 += 1 } else { let _ = tiny.put(keys[i].clone(), 1) }
     }
     let h = "cache hits per 1000 requests"
     r.note(h, "oldest write goes", hits.0 / 200)
-    r.note(h, "LRU, cache package", hits.1 / 200)
-    r.note(h, "TinyLFU, cache package", hits.2 / 200)
+    r.note(h, "LRU", hits.1 / 200)
+    r.note(h, "SIEVE, exudate.kit", hits.2 / 200)
+    r.note(h, "LRU, cache package (early)", hits.3 / 200)
+    r.note(h, "TinyLFU, cache package (early)", hits.4 / 200)
     let i: u64 = 0
     r.time(g, "oldest write goes", { =>
         i = (i + 1) % keys.len()
-        if oldest.get(keys[i]) { 0 } else { 0u64.black_box() }
-    })
-    r.time(g, "LRU, cache package", { =>
-        i = (i + 1) % keys.len()
-        let k = keys[i]
-        if lru.get(k) is .None { let _ = lru.put(k, k) }
+        let _ = oldest.get(keys[i])
         0
     })
-    r.time(g, "TinyLFU, cache package", { =>
+    r.time(g, "LRU", { =>
         i = (i + 1) % keys.len()
-        let k = keys[i]
-        if tiny.get(k) is .None { let _ = tiny.put(k, k) }
+        let _ = recent.get(keys[i])
         0
+    })
+    r.time(g, "SIEVE, exudate.kit", { =>
+        i = (i + 1) % keys.len()
+        let _ = sieve_get(mut sieve, keys[i])
+        0
+    })
+    r.time(g, "LRU, cache package (early)", { =>
+        i = (i + 1) % keys.len()
+        if lru.get(keys[i]) is .None { let _ = lru.put(keys[i].clone(), 1) }
+        0
+    })
+    r.time(g, "TinyLFU, cache package (early)", { =>
+        i = (i + 1) % keys.len()
+        if tiny.get(keys[i]) is .None { let _ = tiny.put(keys[i].clone(), 1) }
+        0
+    })
+}
+
+priv fn sieve_get(mut c: exudate.kit.Cache<u64>, key: str) -> bool {
+    if c.get(key, 0) is .Some(_) { return true }
+    let _ = c.put(key, 1, 1)
+    false
+}
+
+// Cross-site requests.
+
+priv fn forgery(mut r: Report) {
+    let g = "refuse requests from other sites"
+    let head = "Host: app.example\r\nOrigin: https://app.example\r\nSec-Fetch-Site: same-origin\r\nX-Csrf-Token: "
+    let signer = exudate.kit.Signer.new("csrf", ["0123456789abcdef0123456789abcdef"]) catch { _ => return }
+    let session = "6f1d0b7c6a5f4e3d2c1b0a998877665544332211ffeeddccbbaa009988776655"
+    let token = signer.tag(session)
+    let sent = http.Response { status: 200, content_type: "", headers: "$head$token\r\n", body: .Empty }
+    r.time(g, "compare the origin", { =>
+        let site = sent.header("Sec-Fetch-Site") ?? ""
+        let origin = sent.header("Origin") ?? ""
+        let host = sent.header("Host") ?? ""
+        if site == "same-origin" && origin.ends_with(host) { 1 } else { 0 }
+    })
+    r.time(g, "HMAC of the session id", { =>
+        let given = sent.header("X-Csrf-Token") ?? ""
+        if signer.check(session, given) { 1 } else { 0 }
     })
 }
 

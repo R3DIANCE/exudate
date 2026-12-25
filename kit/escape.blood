@@ -10,16 +10,15 @@ pub fn escape_html(text: str) -> str {
     out
 }
 
+priv const SPECIAL: std.bytes.ByteSet = std.bytes.ByteSet.of("&<>\"'")
+
 /// Like [[escape_html]], at the end of `out`.
 pub fn push_escaped(mut out: str, text: str) {
     let b: [u8] = text
     let from: u64 = 0
-    for i in 0..b.len {
-        // The five characters are all in this range, and few others are common.
-        if b[i] > '>' { continue }
-        let with = match b[i] { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&#39;", _ => continue }
+    while SPECIAL.find_first(b, from) is .Some(i) {
         out.push(text[from..i])
-        out.push(with)
+        out.push(match b[i] { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", _ => "&#39;" })
         from = i + 1
     }
     out.push(text[from..])

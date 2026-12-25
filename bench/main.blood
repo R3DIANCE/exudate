@@ -26,6 +26,8 @@ pub fn main() fails { std.sys.IoError } {
             if only == "" || only == "ids" { ids(mut r) }
             if only == "" || only == "headers" { headers(mut r) }
             if only == "" || only == "escaping" { escaping(mut r) }
+            if only == "" || only == "api_docs" { api_docs(mut r) }
+            if only == "" || only == "forgery" { forgery(mut r) }
             if only == "" || only == "topics" { topics(mut r) }
             if only == "" || only == "schedules" { schedules(mut r) }
         }

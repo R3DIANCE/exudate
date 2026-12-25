@@ -114,7 +114,6 @@ priv fn Cache.unlink<V>(mut c: Cache<V>, key: str) -> Option<u64> {
     if older == NONE { c.oldest = newer } else { c.slots[older.to_u64()].newer = newer }
     if c.hand == i { c.hand = newer }
     c.weight -= c.slots[at].weight
-    c.slots[at].key = ""
     c.free.push(i)
     .Some(at)
 }
@@ -139,6 +138,6 @@ priv fn Cache.drop_one<V>(mut c: Cache<V>) -> bool {
         i = if next == NONE { c.oldest } else { next }
     }
     c.hand = i
-    let key = c.slots[i.to_u64()].key.clone()
+    let key = std.mem.replace(mut c.slots[i.to_u64()].key, "")
     c.remove(key)
 }
