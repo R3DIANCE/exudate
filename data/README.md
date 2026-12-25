@@ -10,7 +10,7 @@ fn main() fails { sql.Error, std.sys.IoError } {
 
         let _ = exudate.data.add_job("mail-7", "mails", "{\"to\":\"ada\"}", now)?
         if exudate.data.claim_job("mails", "worker-1", now)? is .Some(job) {
-            std.sys.Stdio.println("sending ${job.body}")?
+            std.sys.Stdio.write_out("sending ${job.body}\n")?
             let _ = exudate.data.finish_job(job)?
         }
 

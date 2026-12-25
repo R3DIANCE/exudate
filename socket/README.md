@@ -29,10 +29,10 @@ fn main() fails { std.sys.IoError, http.RouteConflict } {
     } {
         scope {
             let sockets = fork { exudate.socket.serve_sockets(exudate.socket.RoomsConfig {})? }
-            let served = try http.serve_exchange(8080)
+            let served: Option<()> = try http.serve_exchange(8080)
             exudate.socket.Rooms.stop()
             sockets.join()?
-            served?
+            if served is .None { std.sys.Stdio.eprintln("The server could not run.") }
         }
     }
 }

@@ -17,11 +17,11 @@ struct SignUp {
 
 fn main() needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError, exudate.kit.WeakSecret } {
     let form = std.json.decode<SignUp>("{\"email\":\"ada@example\",\"password\":\"short\"}")?
-    for issue in exudate.kit.issues(form) { std.sys.Stdio.println("${issue.path}: ${issue.message}")? }
+    for issue in exudate.kit.issues(form) { std.sys.Stdio.write_out("${issue.path}: ${issue.message}\n")? }
 
     let signer = exudate.kit.Signer.new("invite", ["a secret of at least 32 characters"])?
     let link = signer.sign_until("team-7", 2_000)
-    std.sys.Stdio.println("${signer.open_at(link, 1_999)} ${signer.open_at(link, 2_000)}")?
+    std.sys.Stdio.write_out("${signer.open_at(link, 1_999)} ${signer.open_at(link, 2_000)}\n")?
 }
 ```
 
@@ -46,7 +46,7 @@ You pass in the time and random bytes yourself, so everything can be tested with
 ## Limits
 
 - Signing, tokens, passwords and encryption use Blood's `std.crypto`. It has **not been audited**, and Blood calls it early. Do not protect anything valuable with it yet.
-- Tokens: no RS256 or ES256, because `std.crypto` cannot check them for this purpose. So keys of big identity providers (JWKS) do not work.
+- Tokens: no RS256 or ES256, because `std.crypto` has neither RSA nor P-256. So keys of big identity providers (JWKS) do not work.
 - `escape_html` is for text and quoted attributes, not for scripts, styles or URLs that strangers chose.
 - Lengths of text count bytes.
 

@@ -16,7 +16,7 @@ layer ShopLive: Shop {
 fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
     provide {
         std.sys.Host, exudate.Visit.Live, ShopLive, Shop.Http.App,
-        exudate.observe.Meters.Live("shop"), exudate.observe.Trace.Live, log.Stderr(log.Stderr.Config {}),
+        exudate.observe.Meters.Live("shop"), exudate.observe.Trace.Live, std.Log.Null, log.Stderr(log.Stderr.Config {}),
         exudate.observe.Traced(exudate.observe.TracedConfig {}),
         exudate.observe.AccessLog(exudate.observe.AccessLogConfig {}),
         exudate.observe.Measured(exudate.observe.MeasuredConfig { token: "for-prometheus" }),

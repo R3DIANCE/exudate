@@ -23,7 +23,8 @@ ask() {
   got=
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.3
-    got=$(curl -s "$@") && break
+    got=$(curl -s "$@" | tr -d '\0') || true
+    [ -z "$got" ] || break
   done
   kill $pid
   wait $pid 2>/dev/null || true
@@ -46,7 +47,9 @@ for p in kit data exudate observe socket; do
     case $p$n in
       exudate1) ask "Hello, Ada!" http://127.0.0.1:8080/hello/Ada ;;
       exudate2) ask '"errors":[{"path":"text","message":"must not be blank"}]' -X POST http://127.0.0.1:8080/notes -H "X-Api-Key: key-of-ada" -H "Content-Type: application/json" -d '{"text":" "}' ;;
-      observe1) ask 'shop_http_requests_total' http://127.0.0.1:8080/metrics -H "Authorization: Bearer for-prometheus" ;;
+      observe1) ask 'shop_http_requests_total{method="GET",route="/orders/{id}",status="200"} 1' http://127.0.0.1:8080/orders/7 http://127.0.0.1:8080/metrics -H "Authorization: Bearer for-prometheus" ;;
+      # What a browser sends to open a WebSocket, and the answer to it.
+      socket1) ask 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' -i --max-time 2 "http://127.0.0.1:8080/ws?name=ada" -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" ;;
       kit1 | data1) ./app.exe ;;
     esac
     n=$((n + 1))
