@@ -68,12 +68,13 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         if shut > now.ms { until = .Some(std.num.min(until ?? shut, shut)) }
         if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
         let least: u32 = if rig.again.len() > 0 { 0 } else { 1 }
-        if until is .Some(t) && least > 0 {
-            if t <= now.ms { least = 0 } else if rig.alarms == 0 || rig.alarm_at > t {
+        if least > 0 && f.rest(until, now) is .Some(ns) {
+            let at = std.sys.Clock.now() + ns
+            if ns == 0 { least = 0 } else if rig.alarms == 0 || rig.alarm_at > at {
                 // It also ends with the next result, so it is set anew for every wait.
-                if ring.push_timeout((t - now.ms) * 1_000_000, http.uring.user_data(TAG_ALARM, 0, 0)) {
+                if ring.push_timeout(ns, http.uring.user_data(TAG_ALARM, 0, 0)) {
                     rig.alarms += 1
-                    rig.alarm_at = t
+                    rig.alarm_at = at
                 } else {
                     least = 0
                 }
@@ -116,6 +117,7 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         }
         ring.commit_cq()
         if seen >= MOST_RESULTS { rig.again.push(std.u64.MAX) }
+        for i in f.wake(now) { attend(mut f, i, now, mut ring, mut rig) }
         while f.timers.pop_due(now.ms) is .Some(i) {
             if f.ring_out(i, now) { attend(mut f, i, now, mut ring, mut rig) } else { part_with(mut f, i, now, mut ring) }
         }
@@ -289,4 +291,8 @@ priv fn end_seat(mut f: Floor, i: u64) needs { std.sys.Net } {
 }
 
 /// A seat that is about to go needs its timer only when its request goes on.
-pub fn Floor.arm_or_not(mut f: Floor, i: u64) { if f.seats[i].held.len() > 0 { f.arm(i) } else { f.timers.set(i, .None) } }
+pub fn Floor.arm_or_not(mut f: Floor, i: u64) {
+    if f.seats[i].held.len() > 0 { return f.arm(i) }
+    f.timers.set(i, .None)
+    if f.seats[i].alarm > 0 { f.drop_alarm(i) }
+}

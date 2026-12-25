@@ -122,8 +122,8 @@ def exchange(port, parts, pause):
         except socket.timeout: return bytes(got) + b"<no end>", True
         except OSError: whole = False
     got = re.sub(rb"Date: [^\r]*", b"Date:", bytes(got))
-    # Which of the two it is depends on how much had arrived when the server looked.
-    return re.sub(rb"(?s)HTTP/1\.1 4(00 Bad Request|31 Request Header Fields Too Large)\r\n.*Connection: close\r\n.*", b"HTTP/1.1 400 or 431, closed", got), whole
+    # When several things are wrong, which one is told depends on how much had arrived when the server looked.
+    return re.sub(rb"(?s)HTTP/1\.1 (400 Bad Request|431 Request Header Fields Too Large|501 Not Implemented)\r\n.*Connection: close\r\n.*", b"HTTP/1.1 400, 431 or 501, closed", got), whole
 
 
 def replies(data, limit=10**9):

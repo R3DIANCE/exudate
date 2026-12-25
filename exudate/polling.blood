@@ -57,7 +57,7 @@ priv fn poll_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor,
         if shut is .Some(t) && t < std.u64.MAX && t > now.ms { until = .Some(std.num.min(until ?? t, t)) }
         if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
         if again.len() > 0 { until = .Some(now.ms) }
-        let wait: Option<u64> = match until { .Some(t) => .Some(if t > now.ms { (t - now.ms) * 1_000_000 } else { 0 }), .None => .None }
+        let wait = f.rest(until, now)
         let polled = try std.sys.Poll.wait(mut poller, mut ready, wait)
         if polled is .Err(e) { if e.is_interrupted() { ready.clear() } else { fail e } }
         now = dates.now()
@@ -97,6 +97,7 @@ priv fn poll_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor,
             }
         }
         ready.clear()
+        for i in f.wake(now) { serve_seat(mut f, i, now, mut poller, mut again) }
         while f.timers.pop_due(now.ms) is .Some(i) {
             if f.ring_out(i, now) { serve_seat(mut f, i, now, mut poller, mut again) } else { drop_seat(mut f, i, now, mut poller) }
         }

@@ -31,6 +31,8 @@ priv struct Seat {
     /// The client sends no more.
     ended: bool = false,
     empty: bool = false,
+    /// Its place among the alarms, counted from 1.
+    alarm: u64 = 0,
 }
 
 pub struct Floor {
@@ -38,7 +40,10 @@ pub struct Floor {
     free: Vec<u64> = [],
     open: u64 = 0,
     parked: u64 = 0,
+    /// When connections have taken too long, in milliseconds.
     timers: http.TimerWheel = http.TimerWheel.new(),
+    /// When waits end, in nanoseconds, with their seats. A heap: the first is the next.
+    alarms: Vec<(u64, u64)> = [],
     router: http.Router,
     cfg: http.Config,
     most: u64,
@@ -120,6 +125,7 @@ pub fn Floor.clear(mut f: Floor, i: u64) {
     f.seats[i].empty = true
     f.seats[i].ended = false
     f.timers.set(i, .None)
+    if f.seats[i].alarm > 0 { f.drop_alarm(i) }
     f.seats[i].conn = http.Conn.open(f.cfg, 0)
     f.seats[i].held = []
     f.seats[i].waiting = false
@@ -311,34 +317,87 @@ pub fn Floor.hurry(mut f: Floor, i: u64) {
     f.arm(i)
 }
 
-/// Milliseconds, never before the moment meant.
-priv fn ms_after(ns: u64) -> u64 { ns / 1_000_000 + if ns % 1_000_000 > 0 { 1u64 } else { 0u64 } }
-
-/// Sets the timer of a seat to what comes first.
+/// Sets the timers of a seat.
 pub fn Floor.arm(mut f: Floor, i: u64) {
-    let at: Option<u64> = if f.seats[i].held.len() == 0 { f.seats[i].conn.phase().deadline() } else { .None }
-    if f.seats[i].held.len() > 0 {
-        if f.unsent(i) { at = .Some(f.seats[i].due) }
-        if f.seats[i].waiting {
-            let over = ms_after(f.seats[i].held[0].due)
-            at = .Some(std.num.min(at ?? over, over))
-        }
-    }
+    let at: Option<u64> = if f.seats[i].held.len() == 0 { f.seats[i].conn.phase().deadline() } else if f.unsent(i) { .Some(f.seats[i].due) } else { .None }
     f.timers.set(i, at)
+    if f.seats[i].waiting { f.set_alarm(i, f.seats[i].held[0].due) } else if f.seats[i].alarm > 0 { f.drop_alarm(i) }
+}
+
+pub fn Floor.set_alarm(mut f: Floor, i: u64, due: u64) {
+    if f.seats[i].alarm == 0 {
+        f.alarms.push((due, i))
+        f.seats[i].alarm = f.alarms.len()
+    } else {
+        let at = f.seats[i].alarm - 1
+        if f.alarms[at].0 == due { return }
+        f.alarms[at] = (due, i)
+    }
+    f.settle(f.seats[i].alarm - 1)
+}
+
+pub fn Floor.drop_alarm(mut f: Floor, i: u64) {
+    let at = f.seats[i].alarm - 1
+    f.seats[i].alarm = 0
+    let Some(last) = f.alarms.try_pop() else { return }
+    if at == f.alarms.len() { return }
+    f.alarms[at] = last
+    f.seats[last.1].alarm = at + 1
+    f.settle(at)
+}
+
+/// Moves one alarm to where it belongs.
+pub fn Floor.settle(mut f: Floor, from: u64) {
+    let at = from
+    let one = f.alarms[at]
+    while at > 0 && f.alarms[(at - 1) / 2].0 > one.0 {
+        let up = f.alarms[(at - 1) / 2]
+        f.alarms[at] = up
+        f.seats[up.1].alarm = at + 1
+        at = (at - 1) / 2
+    }
+    let n = f.alarms.len()
+    while 2 * at + 1 < n {
+        let child = 2 * at + 1
+        if child + 1 < n && f.alarms[child + 1].0 < f.alarms[child].0 { child += 1 }
+        let down = f.alarms[child]
+        if down.0 >= one.0 { break }
+        f.alarms[at] = down
+        f.seats[down.1].alarm = at + 1
+        at = child
+    }
+    f.alarms[at] = one
+    f.seats[one.1].alarm = at + 1
+}
+
+/// How long the loop may sleep, in nanoseconds, with `until` in milliseconds as the latest end.
+pub fn Floor.rest(f: Floor, until: Option<u64>, now: http.Now) -> Option<u64> needs { std.sys.Clock } {
+    let most: Option<u64> = match until { .Some(t) => .Some(if t > now.ms { (t - now.ms) * 1_000_000 } else { 0 }), .None => .None }
+    if f.alarms.len() == 0 { return most }
+    let left = std.u64.saturating_sub(f.alarms[0].0, std.sys.Clock.now())
+    .Some(std.num.min(most ?? left, left))
+}
+
+/// Ends the waits whose time has come, and gives their seats.
+pub fn Floor.wake(mut f: Floor, now: http.Now) -> Vec<u64> needs { http.App, Waits, Crew, std.sys.Clock } {
+    let woken: Vec<u64> = []
+    if f.alarms.len() == 0 { return woken }
+    let clock = std.sys.Clock.now()
+    while f.alarms.len() > 0 && f.alarms[0].0 <= clock {
+        let i = f.alarms[0].1
+        f.drop_alarm(i)
+        if !f.seats[i].waiting { continue }
+        f.end_wait(i, if f.seats[i].held[0].good { Waited.Done } else { Waited.TimedOut }, now)
+        woken.push(i)
+    }
+    woken
 }
 
 /// The timer of a seat rang. False when the connection is at its end.
-pub fn Floor.ring_out(mut f: Floor, i: u64, now: http.Now) -> bool needs { http.App, Waits, Crew, std.sys.Clock } {
-    if f.seats[i].held.len() == 0 {
-        http.tick(mut f.seats[i].conn, f.cfg, now)
-        return !(f.seats[i].conn.phase() is .Closed)
-    }
-    if f.unsent(i) && now.ms >= f.seats[i].due { return false }
-    if f.seats[i].waiting && now.ms >= ms_after(f.seats[i].held[0].due) {
-        let got = if f.seats[i].held[0].good { Waited.Done } else { Waited.TimedOut }
-        f.end_wait(i, move got, now)
-    }
-    true
+pub fn Floor.ring_out(mut f: Floor, i: u64, now: http.Now) -> bool {
+    if f.seats[i].held.len() > 0 { return !(f.unsent(i) && now.ms >= f.seats[i].due) }
+    http.tick(mut f.seats[i].conn, f.cfg, now)
+    !(f.seats[i].conn.phase() is .Closed)
 }
 
 /// The client is gone. True when its request goes on without it and keeps the seat.
@@ -370,4 +429,32 @@ pub fn Floor.leave(mut f: Floor, i: u64, now: http.Now) -> bool needs { http.App
     f.seats[i].held = []
     f.seats[i].conn.hung_up()
     false
+}
+
+test "alarms ring in the order of their times" {
+    let f = Floor { router: http.Router.compile([])?, cfg: http.Config {}, most: 100, waits: ServeConfig {}, mark: "" }
+    let dates = http.DateCache.new()
+    let now = dates.now()
+    for _ in 0..60 { let _ = f.sit(-1, now) }
+    let r = std.rand.seeded(3)
+    let want: Vec<u64> = [0 for _ in 0..60]
+    for _ in 0..5_000 {
+        let i = r.below(60)
+        if r.below(3) == 0 {
+            if want[i] > 0 { f.drop_alarm(i) }
+            want[i] = 0
+        } else {
+            want[i] = 1 + r.below(50)
+            f.set_alarm(i, want[i])
+        }
+        let first: u64 = 0
+        let n: u64 = 0
+        for k in 0..60 {
+            if want[k] == 0 { continue }
+            n += 1
+            if first == 0 || want[k] < first { first = want[k] }
+        }
+        assert f.alarms.len() == n
+        assert n == 0 || f.alarms[0].0 == first && want[f.alarms[0].1] == first
+    }
 }
