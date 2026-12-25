@@ -433,9 +433,7 @@ pub fn Floor.leave(mut f: Floor, i: u64, now: http.Now) -> bool needs { http.App
 
 test "alarms ring in the order of their times" {
     let f = Floor { router: http.Router.compile([])?, cfg: http.Config {}, most: 100, waits: ServeConfig {}, mark: "" }
-    let dates = http.DateCache.new()
-    let now = dates.now()
-    for _ in 0..60 { let _ = f.sit(-1, now) }
+    for _ in 0..60 { f.seats.push(Seat { conn: http.Conn.open(f.cfg, 0) }) }
     let r = std.rand.seeded(3)
     let want: Vec<u64> = [0 for _ in 0..60]
     for _ in 0..5_000 {
