@@ -189,7 +189,7 @@ None of the packages Blood marks as early is a direct dependency. One comes in t
 
 ## Limits
 
-- One thread answers the requests, one after the other. A slow handler holds up the others, so give slow work to a job. For more throughput run several processes behind a proxy.
+- One thread answers the requests, one after the other. A slow handler holds up the others, so give slow work to a job. On Linux, `exudate.on_cores` runs a copy of the app on every core.
 - `http.serve` listens on this computer only, without TLS. End HTTPS at a proxy in front.
 - Schemas in the OpenAPI document name your types but do not list their fields, because Blood's contract does not carry them.
 - Sign-in with keys of big identity providers (RS256, JWKS) is not possible.

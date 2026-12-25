@@ -158,3 +158,44 @@ test "the client made from the service talks through the whole stack" {
         assert !(try api.who()).is_ok()
     }
 }
+
+fn one_core(listener: std.os.Fd, options: http.ServeOptions, done: std.sync.Atomic<bool>) -> Result<(), exudate.ServeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { exudate.Visit.Live, NotesLive, Notes.Http.App } {
+        try {
+            http.serve_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200, max_conns: options.max_conns }, { _ => if done.load(.Acquire) { .Stop } else { .Continue } })?
+            .Ok(())
+        } catch { _ => .Err(exudate.ServeError { message: "did not serve" }) }
+    }
+}
+
+/// A port that is free afterwards. While it is taken, [[exudate.on_cores]] has to say so.
+fn refused_port() -> u16 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let taken = http.listen(0)?
+    defer std.sys.Net.close_quiet(move taken)
+    let port = std.sys.Net.local_port(taken)?
+    let refused = try exudate.on_cores(port, exudate.CoresConfig { copies: 3 }, { _, _ => .Ok(()) })
+    assert refused is .Err(e) && e.message.starts_with("port $port: ")
+    port
+}
+
+test "copies of an app share a port, and a taken port is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let port = refused_port()?
+
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let client = fork {
+                defer done.store(true, .Release)
+                let good: u64 = 0
+                for i in 0..60 {
+                    let r = ask("http://127.0.0.1:$port/notes", "Content-Type", "Accept", "*/*") ?? Seen { status: 0, header: "", body: "" }
+                    if r.status == 200 { good += 1 } else if i < 20 { std.sys.Clock.sleep(std.time.millis(10)) }
+                }
+                good
+            }
+            let served = try exudate.on_cores(port, exudate.CoresConfig { copies: 3 }, { l, o => one_core(l, o, done) })
+            assert served is .Ok(_)
+            assert client.join_ok() >= 40
+        }
+    }
+}

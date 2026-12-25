@@ -1,0 +1,13 @@
+{
+  "display_name": "exudate",
+  "language": "Blood",
+  "type": "experimental",
+  "mode": "standard",
+  "engine": "exudate",
+  "completeness": { "routing": true, "middleware": true, "request": true, "response": true },
+  "description": "A typed service with exudate's layers around it. One copy per core, each with its own SO_REUSEPORT listener.",
+  "repo": "https://github.com/R3DIANCE/exudate",
+  "enabled": true,
+  "tests": ["baseline", "limited-conn", "async", "latency-1m", "latency-10k", "connections-1m", "json", "json-comp"],
+  "maintainers": ["R3DIANCE"]
+}

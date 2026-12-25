@@ -1,0 +1,68 @@
+/// Running one app on every core.
+namespace exudate
+
+pub struct CoresConfig {
+    /// How many copies of the app run. 0 is one for each core this process may use.
+    pub copies: u64 = 0,
+    /// Where to listen, and the limits of each copy. `max_conns` counts per copy.
+    pub options: http.ServeOptions = http.ServeOptions {},
+}
+
+/// Why a server did not start, or stopped.
+@derive(std.Eq, std.Show)
+pub struct ServeError { pub message: str }
+
+/// Runs `serve` once per core at the same time, each with its own listener on `port`. Linux spreads
+/// new connections over them. When one copy fails, the others stop too.
+///
+/// Every copy builds its own layers, so they never wait for each other. To share something, such as
+/// a rate limit, provide it around this call.
+///
+/// Systems other than Linux don't spread connections, so there one copy runs.
+pub fn on_cores(port: u16, cfg: CoresConfig, serve: |std.os.Fd, http.ServeOptions| -> Result<(), ServeError> from {}) needs { std.sys.Net, std.tasks.Tasks } fails { ServeError } {
+    let copies = if !std.os.linux() { 1 } else if cfg.copies > 0 { cfg.copies } else { std.tasks.Tasks.width() }
+    let r: Result<(), ServeError> = scope {
+        copies_from(copies, port, copies > 1, cfg.options, std.tasks.scope_token(), serve)
+    }
+    match r { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+/// Runs the last of `left` copies here and the others beside it. The first failure ends them all.
+priv fn copies_from(left: u64, port: u16, shared: bool, options: http.ServeOptions, all: std.tasks.CancelToken, serve: |std.os.Fd, http.ServeOptions| -> Result<(), ServeError> from {}) -> Result<(), ServeError> needs { std.sys.Net, std.tasks.Tasks } {
+    if left <= 1 {
+        let r = one_copy(port, shared, options, serve)
+        if r is .Err(_) { all.cancel() }
+        return r
+    }
+    scope {
+        let one = fork {
+            let r = one_copy(port, shared, options, serve)
+            if r is .Err(_) { all.cancel() }
+            r
+        }
+        let rest = copies_from(left - 1, port, shared, options, all, serve)
+        let first = one.join_ok()
+        if first is .Err(_) { first } else { rest }
+    }
+}
+
+priv fn one_copy(port: u16, shared: bool, options: http.ServeOptions, serve: |std.os.Fd, http.ServeOptions| -> Result<(), ServeError> from {}) -> Result<(), ServeError> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(options.addr), port)
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port: shared, backlog: 4096 })? } catch {
+        e => return .Err(ServeError { message: "port $port: $e" }),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    serve(listener, options)
+}
+
+/// Serves the app around it on a listener from [[on_cores]].
+pub fn serve_listener(listener: std.os.Fd, options: http.ServeOptions) -> Result<(), ServeError> needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        http.serve_on(listener, options, { _ => http.TickAction.Continue })?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err(ServeError { message: "$path: $kind" }),
+        http.RouteConflict.Duplicate { path, .. } => .Err(ServeError { message: "two routes for $path" }),
+        _ => .Err(ServeError { message: "routes that nobody can tell apart" }),
+    }
+}

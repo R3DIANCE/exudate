@@ -1,0 +1,55 @@
+# HttpArena's HTTP/1.1 benchmark at a size a small runner holds. Only started by hand.
+name: arena
+on:
+  workflow_dispatch:
+    inputs:
+      entries: { description: "Entries; exudate@COMMIT is a commit of this repository", default: "exudate@main" }
+      profiles: { description: "JSON list of profiles", default: '["baseline","limited-conn","async","latency-1m","latency-10k","connections-1m","json","json-comp"]' }
+      rounds: { default: "3" }
+      validate: { description: "Run HttpArena's validation first", type: boolean, default: true }
+permissions: { contents: read }
+concurrency: { group: arena }
+jobs:
+  validate:
+    if: inputs.validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - &arena
+        name: HttpArena at the pinned commit
+        run: |
+          . arena/pins.env
+          git init -q ../ha && cd ../ha && git remote add origin https://github.com/http-arena/HttpArena.git
+          git fetch -q --depth 1 origin $HTTPARENA $PR_BLOOD $PR_BLOOD_HTTP
+          git checkout -q $HTTPARENA
+          git checkout -q $PR_BLOOD -- frameworks/blood
+          git checkout -q $PR_BLOOD_HTTP -- frameworks/blood-http
+          sed -i "s/^ARG GCANNON_REF=main/ARG GCANNON_REF=$GCANNON/" docker/gcannon.Dockerfile
+          sudo sysctl -qw net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=65535 net.core.netdev_max_backlog=65535 net.ipv4.ip_local_port_range='1024 65535' net.ipv4.tcp_max_tw_buckets=131072 net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_reserved_ports=5432,6379,8080,8081,8082,8443,9090 fs.nr_open=2097152
+      - name: Validate every commit of exudate asked for
+        env: { ENTRIES: "${{ inputs.entries }}" }
+        run: |
+          for e in $ENTRIES; do case $e in exudate@*)
+            c=${e#exudate@}; rm -rf ../ha/frameworks/exudate; cp -r arena/entry ../ha/frameworks/exudate
+            sed -i "s/^ARG EXUDATE=.*/ARG EXUDATE=$c/" ../ha/frameworks/exudate/Dockerfile
+            echo "== $e"; (cd ../ha && ./scripts/validate.sh exudate) || exit 1 ;;
+          esac; done
+  measure:
+    needs: validate
+    if: always() && (needs.validate.result == 'success' || needs.validate.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: { profile: "${{ fromJson(inputs.profiles) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - *arena
+      - run: lscpu | grep -E "Model name|Thread|Core|MHz|^CPU\(s\)"; free -g
+      - name: Measure
+        env: { ENTRIES: "${{ inputs.entries }}", PROFILE: "${{ matrix.profile }}", ROUNDS: "${{ inputs.rounds }}" }
+        run: python3 -u arena/run.py ../ha "$PROFILE" "$ROUNDS" "$PROFILE.json" $ENTRIES
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.profile }}", path: "${{ matrix.profile }}.json" }
