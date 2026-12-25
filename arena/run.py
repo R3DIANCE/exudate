@@ -60,6 +60,7 @@ for e, n in names.items():
         # The image exists: benchmark.sh need not ask Docker to build it again.
         b = arena / "frameworks" / n / "build.sh"
         b.write_text("#!/bin/sh\nexit 0\n"); b.chmod(0o755)
+    run("docker", "builder", "prune", "-af", capture_output=True)
 
 rows = {e: [] for e in entries}
 ready = [e for e in entries if built[e]]

@@ -20,6 +20,7 @@ jobs:
         name: HttpArena at the pinned commit
         run: |
           . arena/pins.env
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           git init -q ../ha && cd ../ha && git remote add origin https://github.com/http-arena/HttpArena.git
           git fetch -q --depth 1 origin $HTTPARENA $PR_BLOOD $PR_BLOOD_HTTP
           git checkout -q $HTTPARENA
