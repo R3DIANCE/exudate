@@ -26,7 +26,7 @@ jobs:
           git fetch -q --depth 1 origin $HTTPARENA $PR_BLOOD $PR_BLOOD_HTTP
           git checkout -q $HTTPARENA
           git checkout -q $PR_BLOOD -- frameworks/blood
-          git checkout -q $PR_BLOOD_HTTP -- frameworks/blood-http
+          git checkout -q $PR_BLOOD_HTTP -- frameworks/blood-http frameworks/blood-http-tuned
           sed -i "s/^ARG GCANNON_REF=main/ARG GCANNON_REF=$GCANNON/" docker/gcannon.Dockerfile
           sudo sysctl -qw net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=65535 net.core.netdev_max_backlog=65535 net.ipv4.ip_local_port_range='1024 65535' net.ipv4.tcp_max_tw_buckets=131072 net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_reserved_ports=5432,6379,8080,8081,8082,8443,9090 fs.nr_open=2097152
       - name: Validate every commit of exudate asked for

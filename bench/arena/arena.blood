@@ -113,8 +113,13 @@ fn serve(data: str, listener: std.os.Fd, options: http.ServeOptions) -> Result<(
 /// The same service on Blood's `http` alone, to see what exudate's layers cost.
 fn serve_bare(data: str, listener: std.os.Fd, options: http.ServeOptions) -> Result<(), exudate.ServeError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     provide { Arena.Live(dataset(data)), Arena.Http.App } {
-        let r = try http.serve_on(listener, options, { _ => http.TickAction.Continue }) catch { _ => return .Err(exudate.ServeError { message: "http stopped" }) }
-        .Ok(r)
+        try {
+            http.serve_on(listener, options, { _ => http.TickAction.Continue })?
+            .Ok(())
+        } catch {
+            std.sys.IoError { path, kind } => .Err(exudate.ServeError { message: "$path: $kind" }),
+            _ => .Err(exudate.ServeError { message: "routes clash" }),
+        }
     }
 }
 
