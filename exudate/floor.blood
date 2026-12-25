@@ -31,6 +31,8 @@ priv struct Seat {
     /// The client sends no more.
     ended: bool = false,
     empty: bool = false,
+    /// When its timer rings, in milliseconds. 0 when it does not.
+    timer: u64 = 0,
     /// Its place among the alarms, counted from 1.
     alarm: u64 = 0,
 }
@@ -124,7 +126,7 @@ pub fn Floor.clear(mut f: Floor, i: u64) {
     if f.seats[i].empty { return }
     f.seats[i].empty = true
     f.seats[i].ended = false
-    f.timers.set(i, .None)
+    f.no_timer(i)
     if f.seats[i].alarm > 0 { f.drop_alarm(i) }
     f.seats[i].conn = http.Conn.open(f.cfg, 0)
     f.seats[i].held = []
@@ -317,11 +319,23 @@ pub fn Floor.hurry(mut f: Floor, i: u64) {
     f.arm(i)
 }
 
-/// Sets the timers of a seat.
+/// Sets the timers of a seat. A timer that rings too early costs less than moving it for every
+/// request: [[Floor.ring_out]] finds nothing to do, and it is set again.
 pub fn Floor.arm(mut f: Floor, i: u64) {
     let at: Option<u64> = if f.seats[i].held.len() == 0 { f.seats[i].conn.phase().deadline() } else if f.unsent(i) { .Some(f.seats[i].due) } else { .None }
-    f.timers.set(i, at)
+    if at is .Some(t) {
+        if f.seats[i].timer == 0 || t < f.seats[i].timer {
+            f.seats[i].timer = std.num.max(t, 1u64)
+            f.timers.set(i, at)
+        }
+    }
     if f.seats[i].waiting { f.set_alarm(i, f.seats[i].held[0].due) } else if f.seats[i].alarm > 0 { f.drop_alarm(i) }
+}
+
+pub fn Floor.no_timer(mut f: Floor, i: u64) {
+    if f.seats[i].timer == 0 { return }
+    f.seats[i].timer = 0
+    f.timers.set(i, .None)
 }
 
 pub fn Floor.set_alarm(mut f: Floor, i: u64, due: u64) {
@@ -395,6 +409,7 @@ pub fn Floor.wake(mut f: Floor, now: http.Now) -> Vec<u64> needs { http.App, Wai
 
 /// The timer of a seat rang. False when the connection is at its end.
 pub fn Floor.ring_out(mut f: Floor, i: u64, now: http.Now) -> bool {
+    f.seats[i].timer = 0
     if f.seats[i].held.len() > 0 { return !(f.unsent(i) && now.ms >= f.seats[i].due) }
     http.tick(mut f.seats[i].conn, f.cfg, now)
     !(f.seats[i].conn.phase() is .Closed)

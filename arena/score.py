@@ -156,7 +156,11 @@ def local(arena, folder):
         if meta.exists(): done[n] = json.loads(meta.read_text("utf8")).get("completeness")
     ranks = board(results, done, LOCAL_SCALE)
     profiles = [p for p in WEIGHTS if p in runs]
-    short = lambda n: "**exudate**" if n.startswith("exudate@") else n
+    ours = [n for n in names if n.startswith("exudate@")]
+    def short(n):
+        if not n.startswith("exudate@"): return n
+        commit, _, way = n[8:].partition(":")
+        return "**exudate**" if len(ours) < 2 else f"**exudate** {commit[:8]} {way}".rstrip()
     say = lambda *c: print("| " + " | ".join(str(x) for x in c) + " |")
     print("### Ranking\n")
     say("Place", "Entry", "Score", *profiles, "Published place"); say(*["---"] * (len(profiles) + 4))

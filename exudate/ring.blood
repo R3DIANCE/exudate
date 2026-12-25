@@ -293,6 +293,6 @@ priv fn end_seat(mut f: Floor, i: u64) needs { std.sys.Net } {
 /// A seat that is about to go needs its timer only when its request goes on.
 pub fn Floor.arm_or_not(mut f: Floor, i: u64) {
     if f.seats[i].held.len() > 0 { return f.arm(i) }
-    f.timers.set(i, .None)
+    f.no_timer(i)
     if f.seats[i].alarm > 0 { f.drop_alarm(i) }
 }
