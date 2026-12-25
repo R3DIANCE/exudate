@@ -70,17 +70,21 @@ pub layer Timed(move name: str): http.App needs { http.App, std.sys.Clock } {
 }
 
 /// Turns errors without a body, or with a plain one, into problem details (RFC 9457) with the id of
-/// the request, and takes the text out of replies of 500 and above.
+/// the request and what [[check]] found, and takes the text out of replies of 500 and above.
 pub layer Problems: http.App needs { http.App, Visit } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
+        let _ = Visit.swap_issues([])
         let r = http.App.handle(mut req)
-        if r.status < 400 || r.status < 500 && r.content_type.contains("json") || r.content_type.contains("html") { return r }
+        let issues = Visit.swap_issues([])
+        if r.status < 400 { return r }
+        if issues.len() == 0 && (r.status < 500 && r.content_type.contains("json") || r.content_type.contains("html")) { return r }
         let shown = ProblemReply {
             title: http.reason(r.status),
             status: r.status,
             detail: if r.status < 500 && r.content_type.starts_with("text/plain") { std.text.from_utf8_lossy(r.body.as_bytes()) } else { "" },
             instance: match Visit.id() { "" => "", id => "urn:uuid:$id" },
+            errors: move issues,
         }
         let out = http.Response.problem_json(r.status, shown)
         out.headers = r.headers.clone()
@@ -96,6 +100,8 @@ priv struct ProblemReply {
     detail: str,
     @std.Json(omit_empty: true)
     instance: str,
+    @std.Json(omit_empty: true)
+    errors: Vec<exudate.kit.Issue>,
 }
 
 pub struct FilesConfig {

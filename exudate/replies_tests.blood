@@ -159,6 +159,11 @@ test "errors are problem details with the id of the request, and keep secrets" {
         assert b.status == 500
         assert !body(b).contains("EIO") && !body(b).contains("/secret")
         assert http.call(.Post, "/notes", "Content-Type: application/json\r\n", "{").status == 422
+        let bad = http.call(.Post, "/notes", "Content-Type: application/json\r\n", "{\"text\":\"\"}")
+        assert bad.status == 422
+        assert body(bad).contains("\"errors\":[{\"path\":\"text\",\"message\":\"needs at least 1 byte\"}]")
+        // Nothing of it is left for the next one.
+        assert !body(http.call(.Post, "/notes", "Content-Type: application/json\r\n", "{")).contains("errors")
         assert get("/notes").status == 200
     }
 }

@@ -3,8 +3,11 @@ namespace exudate_tests
 @derive(std.Json, Eq, Show)
 pub struct Note { id: u64, text: str }
 
-@derive(std.Json)
-pub struct NewNote { text: str }
+@derive(std.Json, exudate.kit.Valid)
+pub struct NewNote {
+    @exudate.kit.Valid(min: 1, max: 100000)
+    text: str,
+}
 
 /// Notes of a team.
 @derive(http.Api)
@@ -16,7 +19,7 @@ service Notes {
     fn one(id: u64, full: Option<bool>) -> Note fails { std.NotFound }
     @http.post(path: "/notes", status: 201)
     @http.body(note)
-    fn add(note: NewNote) -> Note
+    fn add(note: NewNote) -> Note fails { exudate.Invalid }
     @http.get(path: "/admin/who")
     fn who() -> str
     @http.get(path: "/big")
@@ -32,7 +35,8 @@ layer NotesLive: Notes needs { exudate.Visit } {
         let all = notes.with { n => n.clone() }
         all.find({ n => n.id == id }) ?? fail std.NotFound {}
     }
-    fn add(note: NewNote) -> Note {
+    fn add(note: NewNote) -> Note fails { exudate.Invalid } {
+        exudate.check(note)?
         notes.with { mut n =>
             let made = Note { id: n.len() + 1, text: note.text.clone() }
             n.push(made.clone())

@@ -1,0 +1,48 @@
+/// The server that `tools/http_bench.py` compares with the other frameworks.
+namespace bench.server
+
+@derive(std.Json)
+pub struct User { pub id: u64, pub verbose: bool, pub name: str }
+
+@derive(std.Json, exudate.kit.Valid)
+pub struct NewNote {
+    @exudate.kit.Valid(min: 1, max: 200)
+    title: str,
+    @exudate.kit.Valid(max: 10)
+    tags: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Note { pub id: u64, pub title: str, pub tags: Vec<str> }
+
+@derive(http.Api)
+service Api {
+    @http.get(path: "/plain")
+    fn plain() -> str
+    @http.get(path: "/users/{id}")
+    fn user(id: u64, verbose: bool) -> User
+    @http.post(path: "/notes")
+    @http.body(body)
+    fn note(body: NewNote) -> Note fails { exudate.Invalid }
+}
+
+layer ApiLive: Api needs { exudate.Visit } {
+    fn plain() -> str { "Hello, World!" }
+    fn user(id: u64, verbose: bool) -> User { User { id, verbose, name: "user $id" } }
+    fn note(body: NewNote) -> Note fails { exudate.Invalid } {
+        exudate.check(body)?
+        Note { id: 1, title: body.title.clone(), tags: body.tags.clone() }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = (std.num.parse_u64(args[0]) ?? 3000).to_u16()
+        if args.len() > 1 && args[1] == "cors" {
+            provide { exudate.Visit.Live, ApiLive, Api.Http.App, exudate.Cors(http.CorsConfig { allow_origins: ["https://app.example"] }) } { http.serve(port)? }
+        } else {
+            provide { exudate.Visit.Live, ApiLive, Api.Http.App } { http.serve(port)? }
+        }
+    }
+}

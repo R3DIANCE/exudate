@@ -112,13 +112,13 @@ priv fn note(mut out: Vec<Issue>, move message: str) {
 }
 
 priv fn length(n: u64, rules: Rules, what: str, mut out: Vec<Issue>) {
-    if rules.min > 0 && n < rules.min.to_u64() { note(mut out, "needs at least ${rules.min} $what") }
-    if rules.max < 0 || n > rules.max.to_u64() { note(mut out, "has more than ${std.num.max(rules.max, 0i64)} $what") }
+    if rules.min > 0 && n < rules.min.to_u64() { note(mut out, "needs at least ${rules.min} $what${if rules.min == 1 { "" } else { "s" }}") }
+    if rules.max < 0 || n > rules.max.to_u64() { note(mut out, "has more than ${std.num.max(rules.max, 0i64)} $what${if rules.max == 1 { "" } else { "s" }}") }
 }
 
 impl Valid for str {
     fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
-        length(value.len(), rules, "bytes", mut out)
+        length(value.len(), rules, "byte", mut out)
         if !rules.format.fits(value) { note(mut out, rules.format.complaint()) }
     }
 }
@@ -165,7 +165,7 @@ impl<T: Valid> Valid for Option<T> {
 /// `min` and `max` limit the number of items. A format applies to each item.
 impl<T: Valid> Valid for Vec<T> {
     fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
-        length(value.len(), rules, "items", mut out)
+        length(value.len(), rules, "item", mut out)
         for i in 0..value.len() {
             let from = out.len()
             Valid.check(value[i], Rules { format: rules.format }, mut out)

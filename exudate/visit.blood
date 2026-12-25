@@ -32,9 +32,32 @@ pub service Visit {
     /// and `caller` is empty again.
     fn take_last_caller() -> str
     fn set_language(move language: str)
+    /// Replaces what was wrong with the input, and returns what was there. See [[check]].
+    fn swap_issues(move issues: Vec<exudate.kit.Issue>) -> Vec<exudate.kit.Issue>
 }
 
-priv struct Seen { id: str = "", nonce: str = "", caller: Option<Caller> = .None, language: str = "", last: str = "" }
+/// The input breaks rules. Answered with 422.
+@derive(Eq, Show)
+pub struct Invalid {}
+
+impl http.Status for Invalid {
+    fn status(e: Self) -> u16 { 422 }
+}
+
+/// Checks input by the rules on its type, see `exudate.kit.Valid`. Call it first in a handler:
+///
+///     fn add(note: NewNote) -> Note fails { exudate.Invalid } {
+///         exudate.check(note)?
+///
+/// With [[Problems]] in the stack the client is told every rule that was broken, and where.
+pub fn check<T: exudate.kit.Valid>(input: T) needs { Visit } fails { Invalid } {
+    let found = exudate.kit.issues(input)
+    if found.len() == 0 { return }
+    let _ = Visit.swap_issues(move found)
+    fail Invalid {}
+}
+
+priv struct Seen { id: str = "", nonce: str = "", caller: Option<Caller> = .None, language: str = "", last: str = "", issues: Vec<exudate.kit.Issue> = [] }
 
 pub layer Visit.Live: Visit {
     let now: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
@@ -60,6 +83,7 @@ pub layer Visit.Live: Visit {
     fn set_language(move language: str) {
         now.with { mut s => s.language = move language }
     }
+    fn swap_issues(move issues: Vec<exudate.kit.Issue>) -> Vec<exudate.kit.Issue> { now.with { mut s => std.mem.replace(mut s.issues, move issues) } }
 }
 
 /// Which paths a layer applies to: those under `only`, or all when it is empty, without those under
