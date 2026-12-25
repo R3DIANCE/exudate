@@ -26,7 +26,8 @@ for e in "$@"; do
     wait
     grep -iE "req/s|requests" load.txt | head -3
     echo "-- by object"; sudo "$perf" report -i perf.data --no-children -g none --sort dso --stdio 2>/dev/null | grep -v '^#' | grep . | head -5
-    echo "-- by function"; sudo "$perf" report -i perf.data --no-children -g none --sort dso,symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -60
+    echo "-- its own functions"; sudo "$perf" report -i perf.data --no-children -g none --sort dso,symbol --stdio 2>/dev/null | grep -v '^#' | grep -vE 'kernel|^ *$' | head -45 | cut -c1-150
+    echo "-- by function"; sudo "$perf" report -i perf.data --no-children -g none --sort dso,symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -25
   fi
   load > load.txt & sleep 1
   sudo timeout -s INT 3 strace -c -f $(echo "$pids" | tr ',' '\n' | sed 's/^/-p /') 2>&1 | head -20
