@@ -11,7 +11,7 @@ RUN curl -fsSL --retry 5 -o /tmp/blood.tar.gz \
 ARG EXUDATE=v0.1.0
 RUN git clone -q https://github.com/R3DIANCE/exudate.git /src && git -C /src checkout -q "$EXUDATE"
 WORKDIR /src
-RUN blood build arena.main --release -o /server
+RUN blood pkg fetch && blood build arena.main --release -o /server
 
 FROM ubuntu:24.04
 COPY --from=build /server /server
