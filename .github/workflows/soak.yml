@@ -1,0 +1,38 @@
+# Mistreats the servers for a while, see arena/soak.py. Only started by hand.
+name: soak
+on:
+  workflow_dispatch:
+    inputs:
+      cases: { description: "Damaged inputs that every server must answer alike", default: "200000" }
+      minutes: { description: "How long good and bad clients use a server", default: "45" }
+      ways: { description: "JSON list of servers to use for long", default: '["ring","poll"]' }
+      seed: { description: "Repeats a run", default: "" }
+permissions: { contents: read }
+env: { BLOOD: 0.0.23, SEED: "${{ inputs.seed }}" }
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - &build
+        name: Build the arena server
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=/usr/bin/clang-18
+          blood pkg fetch
+          blood build arena.main --release -o server
+          . arena/pins.env
+          curl -fsSL --retry 5 -o dataset.json "https://raw.githubusercontent.com/http-arena/HttpArena/$HTTPARENA/data/dataset.json"
+      - run: python3 arena/soak.py fuzz ./server dataset.json ${{ inputs.cases }}
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: { way: "${{ fromJSON(inputs.ways) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - *build
+      - run: python3 arena/soak.py soak ./server dataset.json ${{ inputs.minutes }} ${{ matrix.way }}
