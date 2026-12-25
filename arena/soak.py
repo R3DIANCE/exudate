@@ -4,7 +4,7 @@
   soak.py fuzz SERVER DATASET CASES [WAY..]     same damaged input to every way of serving; replies must agree
   soak.py soak SERVER DATASET MINUTES WAY       good, slow, rude and broken clients at once; memory must not grow
 
-A WAY is an argument of the server: bare, poll or ring. SEED=n repeats a run."""
+A WAY is an argument of the server: std (the loop of Blood's http), poll or ring. SEED=n repeats a run."""
 import os, random, re, socket, struct, subprocess, sys, threading, time, multiprocessing as mp
 
 HOST = "127.0.0.1"
@@ -304,5 +304,5 @@ def soak(exe, data, minutes, way):
 if __name__ == "__main__":
     what, exe, data, n, *ways = sys.argv[1:]
     exe, data = os.path.abspath(exe), os.path.abspath(data)
-    if what == "fuzz": sys.exit(fuzz(exe, data, int(n), ways or ["bare", "poll", "ring"]))
+    if what == "fuzz": sys.exit(fuzz(exe, data, int(n), ways or ["std", "poll", "ring"]))
     sys.exit(soak(exe, data, float(n), ways[0]))
