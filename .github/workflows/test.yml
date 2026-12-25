@@ -23,7 +23,9 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
+      - name: The README is that of the main package
+        run: cmp README.md exudate/README.md
       # Each package as other projects get it: added as a dependency, where stricter rules apply.
       - name: Check a project that adds this commit
         if: github.event_name == 'push'
-        run: sh tools/consume.sh "github:$GITHUB_REPOSITORY" "$GITHUB_SHA" "$RUNNER_TEMP/app"
+        run: sh tools/consume.sh "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" "$RUNNER_TEMP/app"

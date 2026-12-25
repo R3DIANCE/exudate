@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", rev: "@SHA@", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "exudate.observe", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", rev: "@SHA@", path: "observe" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

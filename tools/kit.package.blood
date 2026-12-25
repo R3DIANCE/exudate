@@ -1,0 +1,9 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", rev: "@SHA@", path: "kit" } }
+    ]
+}
