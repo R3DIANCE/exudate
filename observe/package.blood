@@ -1,0 +1,21 @@
+/// See what a server built with exudate does: an access log, Prometheus metrics per route, and
+/// OpenTelemetry traces that follow a request across services.
+Package {
+    name: "exudate.observe"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood, caps: [] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+    batches: [
+        Batch { name: "observe", include: ["observe/*.blood"], exclude: ["observe/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["observe/*_tests.blood"] }
+    ]
+}

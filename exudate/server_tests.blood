@@ -1,0 +1,147 @@
+namespace exudate_tests
+
+/// The simplest way to read a pattern, and the priority of fixed text over parameters from the left.
+fn naive(patterns: Vec<str>, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_rank = ""
+    let want = path.split("/")
+    for i in 0..patterns.len() {
+        let have = patterns[i].split("/")
+        if have.len() != want.len() { continue }
+        let rank = ""
+        let ok = true
+        for j in 0..have.len() {
+            if have[j].starts_with("{") {
+                if want[j].len() == 0 { ok = false }
+                rank.push("1")
+            } else {
+                if have[j] != want[j] { ok = false }
+                rank.push("0")
+            }
+        }
+        if ok && (best is .None || rank < best_rank) {
+            best = .Some(i)
+            best_rank = rank.clone()
+        }
+    }
+    best
+}
+
+fn router_of(patterns: Vec<str>) -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    for i in 0..patterns.len() { b.add(.Get, patterns[i], i.to_u32())? }
+    b.compile()?
+}
+
+test "the router agrees with trying every pattern" {
+    let rng = std.rand.seeded(11)
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    for _ in 0..60 {
+        let patterns: Vec<str> = []
+        for _ in 0..12 {
+            let segs = 1 + rng.below(3)
+            let p = ""
+            for k in 0..segs { p.push(["/a", "/b", "/ab", "/{x$k}"][rng.below(4)].clone()) }
+            let more = patterns.clone()
+            more.push(p.clone())
+            // A pattern that conflicts with another is refused at the start, a repeated one always.
+            let fits = (try router_of(more)).is_ok()
+            if patterns.contains(p) { assert !fits }
+            if fits { patterns.push(move p) }
+        }
+        assert patterns.len() >= 4
+        let r = router_of(patterns)?
+        for _ in 0..60 {
+            let path = ""
+            for _ in 0..1 + rng.below(3) { path.push(["/a", "/b", "/ab", "/zz"][rng.below(4)].clone()) }
+            let want = naive(patterns, path)
+            let got: Option<u64> = match r.match_bytes(.Get, path, mut spans) { .Found { index, .. } => .Some(index), _ => .None }
+            assert got == want
+        }
+    }
+}
+
+test "finding a route allocates nothing" {
+    let b = http.RouterBuilder.new()
+    for i in 0..200u32 { b.add(.Get, "/v1/area$i/{id}/items/{item}", i)? }
+    let r = b.compile()?
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let path = "/v1/area150/42/items/77"
+    let _ = r.match_bytes(.Get, path, mut spans)
+    let before = std.perf.heap_allocs()
+    for _ in 0..1000 { let _ = r.match_bytes(.Get, path, mut spans) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "broken requests get a 4xx and never reach the app" {
+    let bad = [
+        "GET /notes HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost : a\r\n\r\n",
+        "GET  /notes HTTP/1.1\r\nHost: a\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nabcde",
+        "POST /notes HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost: a\r\nX: a\u{0}b\r\n\r\n",
+        "GET /%zz HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /notes/1%00 HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost: a\r\nCookie: ${"x".repeat(100_000)}\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 9999999\r\n\r\n{",
+    ]
+    provide { std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Problems, exudate.Requests(exudate.RequestsConfig {}) } {
+        for raw in bad {
+            let r = http.call_raw(raw, http.Config {})
+            assert r.status >= 400 && r.status < 500
+        }
+    }
+}
+
+priv struct Seen { status: u16, header: str, body: str }
+
+fn ask(url: str, header: str, name: str, value: str) -> Seen needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let r = http.Client.execute(http.ClientRequest.get(url).with_header(name, value)?)?
+    Seen { status: r.status, header: r.header(header) ?? "", body: std.text.from_utf8_lossy(r.bytes()) }
+}
+
+test "a whole stack answers real requests on a loopback socket" {
+    let keys = exudate.kit.ApiKeys.new()
+    keys.add(exudate.kit.ApiKeys.hash("key-a"), exudate.kit.KeyInfo { owner: "robot" })
+    let rule = exudate.RequireConfig { paths: exudate.Paths { only: ["/admin"] } }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let client = fork {
+                defer done.store(true, .Release)
+                let seen: Vec<Seen> = []
+                seen.push(ask("$base/notes", "X-Request-Id", "Accept", "*/*") ?? Seen { status: 0, header: "", body: "" })
+                seen.push(ask("$base/big", "Content-Encoding", "Accept-Encoding", "gzip") ?? Seen { status: 0, header: "", body: "" })
+                seen.push(ask("$base/admin/who", "WWW-Authenticate", "Accept", "*/*") ?? Seen { status: 0, header: "", body: "" })
+                seen.push(ask("$base/admin/who", "Cache-Control", "X-Api-Key", "key-a") ?? Seen { status: 0, header: "", body: "" })
+                seen.push(ask("$base/none", "Content-Type", "Accept", "*/*") ?? Seen { status: 0, header: "", body: "" })
+                seen
+            }
+            let served = try { provide {
+                exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Require(rule.clone()), exudate.Keys(keys.clone(), exudate.KeysConfig {}),
+                exudate.Compress(exudate.CompressConfig {}), exudate.Problems, exudate.Requests(exudate.RequestsConfig {}),
+            } {
+                http.serve_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 }, { _ => if done.load(.Acquire) { .Stop } else { .Continue } })?
+                true
+            } } catch { _ => false }
+            let seen = client.join()?
+            assert served
+            assert seen[0].status == 200
+            assert seen[0].body == "[]"
+            assert seen[0].header.len() == 36
+            assert seen[1].header == "gzip"
+            assert seen[1].body.len() < 4000
+            assert seen[2].status == 401
+            assert seen[2].header == "Bearer"
+            assert seen[3].body == "robot"
+            assert seen[3].header == "private, no-store"
+            assert seen[4].status == 404
+            assert seen[4].header.starts_with("application/problem+json")
+        }
+    }
+}

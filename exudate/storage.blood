@@ -1,0 +1,113 @@
+/// Files by name: in memory or in a folder.
+namespace exudate
+
+pub enum StorageFailed {
+    /// A name is made of parts split by `/`. Each part has letters, digits, `.`, `_` and `-`, and does
+    /// not start with a dot.
+    BadName { name: str },
+    Full,
+    Failed { reason: str },
+}
+
+pub service Storage {
+    fn put(name: str, move bytes: Vec<u8>) fails { StorageFailed }
+    fn get(name: str) -> Option<Vec<u8>> fails { StorageFailed }
+    /// Whether there was one.
+    fn remove(name: str) -> bool fails { StorageFailed }
+}
+
+/// Whether [[Storage]] takes `name`. It keeps out `..`, absolute paths and what Windows treats specially.
+pub fn is_storage_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 512 { return false }
+    for part in name.split("/") {
+        if part.len() == 0 || part.len() > 200 || part.starts_with(".") || part.ends_with(".") { return false }
+        let b: [u8] = part
+        for c in b { if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false } }
+        let end = std.text.find(part, ".") ?? part.len()
+        let stem = std.text.ascii_lower_str(part[..end].clone())
+        for one in ["con", "prn", "aux", "nul"] { if stem == one { return false } }
+        if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+    }
+    true
+}
+
+/// Keeps at most `bytes` in memory, and answers `Full` beyond.
+pub layer Storage.Memory(bytes: u64): Storage {
+    let files: std.sync.Mutex<Map<str, Vec<u8>>> = std.sync.Mutex.new<Map<str, Vec<u8>>>(Map.new<str, Vec<u8>>())
+    let used: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn put(name: str, move data: Vec<u8>) fails { StorageFailed } {
+        if !is_storage_name(name) { fail StorageFailed.BadName { name: name.clone() } }
+        let size = data.len()
+        let ok = files.with { mut f =>
+            let old = match f.get_view(name) { .Some(v) => v.len(), .None => 0 }
+            let now = used.load(.Relaxed) - old + size
+            if now > bytes {
+                false
+            } else {
+                used.store(now, .Relaxed)
+                f.insert(name.clone(), move data)
+                true
+            }
+        }
+        if !ok { fail StorageFailed.Full }
+    }
+    fn get(name: str) -> Option<Vec<u8>> fails { StorageFailed } { files.with { f => f.get_cloned(name) } }
+    fn remove(name: str) -> bool fails { StorageFailed } {
+        files.with { mut f =>
+            match f.remove(name) {
+                .Some(v) => {
+                    let _ = used.fetch_sub(v.len(), .Relaxed)
+                    true
+                }
+                .None => false,
+            }
+        }
+    }
+}
+
+/// Keeps files below a folder. A file appears under its name only once it is complete.
+///
+/// The folder must be the app's own: a link somebody else puts into it would be followed.
+pub layer Storage.Folder(move folder: str): Storage needs { std.sys.Fs, std.sys.Random } {
+    fn put(name: str, move data: Vec<u8>) fails { StorageFailed } {
+        if !is_storage_name(name) { fail StorageFailed.BadName { name: name.clone() } }
+        let path = "$folder/$name"
+        // Names never start with a dot, so nothing else can be called this.
+        let mark = random_text(12) catch { _ => fail StorageFailed.Failed { reason: "no random bytes" } }
+        let half = "$folder/.$mark"
+        try {
+            let cut = std.text.rfind(path, "/") ?? 0
+            std.sys.Fs.make_dir_all(path[..cut].clone())?
+            std.sys.Fs.write(half, data)?
+            std.sys.Fs.rename(half, path)?
+        } catch { e => fail StorageFailed.Failed { reason: "$e" } }
+    }
+    fn get(name: str) -> Option<Vec<u8>> fails { StorageFailed } {
+        if !is_storage_name(name) { fail StorageFailed.BadName { name: name.clone() } }
+        try {
+            if !std.sys.Fs.exists("$folder/$name")? { .None } else { .Some(std.sys.Fs.read("$folder/$name")?) }
+        } catch { e => fail StorageFailed.Failed { reason: "$e" } }
+    }
+    fn remove(name: str) -> bool fails { StorageFailed } {
+        if !is_storage_name(name) { fail StorageFailed.BadName { name: name.clone() } }
+        try {
+            if !std.sys.Fs.exists("$folder/$name")? {
+                false
+            } else {
+                std.sys.Fs.remove("$folder/$name")?
+                true
+            }
+        } catch { e => fail StorageFailed.Failed { reason: "$e" } }
+    }
+}
+
+/// A path that lets whoever has it fetch `name` until `expires`, in seconds since 1970.
+pub fn signed_path(signer: exudate.kit.Signer, at: str, name: str, expires: u64) -> str {
+    "$at/$name?expires=$expires&signature=${signer.tag("$name\n$expires")}"
+}
+
+/// The bytes a request for [[signed_path]] asks for, or `None` when the signature is wrong or too old.
+pub fn open_signed(signer: exudate.kit.Signer, name: str, expires: u64, signature: str) -> Option<Vec<u8>> needs { Storage, std.sys.Clock } fails { StorageFailed } {
+    if now_secs() >= expires || !signer.check("$name\n$expires", signature) { return .None }
+    Storage.get(name)?
+}

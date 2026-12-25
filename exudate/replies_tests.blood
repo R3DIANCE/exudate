@@ -71,7 +71,7 @@ layer Pay: http.App {
 }
 
 test "a request with an idempotency key runs once" {
-    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, Pay, exudate.OnceStore.Memory(2), exudate.Once(exudate.OnceConfig { ttl: 100 }) } {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, Pay, exudate.MemoryOnce(2), exudate.Once(exudate.OnceConfig { ttl: 100 }) } {
         let one = "Idempotency-Key: one\r\n"
         assert body(http.call(.Post, "/pay", one, "5")) == "1"
         let again = http.call(.Post, "/pay", one, "5")
@@ -96,12 +96,12 @@ test "a request with an idempotency key runs once" {
 }
 
 test "a key that is still running gets 409" {
-    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, Pay, exudate.OnceStore.Memory(5), exudate.Once(exudate.OnceConfig { required: true }) } {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Visit.Live, Pay, exudate.MemoryOnce(5), exudate.Once(exudate.OnceConfig { required: true }) } {
         assert http.call(.Post, "/pay", "", "5").status == 400
         assert http.call(.Post, "/pay", "Idempotency-Key: ${"k".repeat(256)}\r\n", "5").status == 400
         let key = std.enc.hex_32(std.crypto.sha256("0:k"))
         let print = std.enc.hex_32(std.crypto.sha256("POST /pay?\n5"))
-        assert exudate.OnceStore.begin(key, print, 1000, 0)? is .New
+        assert exudate.kit.OnceStore.begin(key, print, 1000, 0)? is .New
         assert http.call(.Post, "/pay", "Idempotency-Key: k\r\n", "5").status == 409
     }
 }

@@ -1,0 +1,168 @@
+namespace exudate_tests
+
+/// A folder of our own below the one for temporary files.
+fn fresh_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir = "${std.sys.temp_dir()}/exudate-${std.Uuid.v4()?.text()}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+fn letter() -> exudate.Mail { exudate.Mail { from: "Shop <shop@example.com>", to: ["ada@example.com"], subject: "Hello", text: "Hi" } }
+
+test "mails are kept in tests, and bad ones refused" {
+    provide { exudate.Mailer.Memory(2) } {
+        let _ = exudate.Mailer.send(letter())?
+        assert exudate.Mailbox.all() == [letter()]
+        for bad in ["ada", "@example.com", "ada@", "a@b.c, eve@evil.example", "a@b.c\r\nBcc: eve@evil.example", "a b@c.d", "a@b@c"] {
+            let m = letter()
+            m.to = [bad.clone()]
+            assert (try exudate.Mailer.send(m)).is_err()
+        }
+        let m = letter()
+        m.subject = "Hi\r\nBcc: eve@evil.example"
+        assert (try exudate.Mailer.send(m)).is_err()
+        for _ in 0..5 { let _ = exudate.Mailer.send(letter())? }
+        assert exudate.Mailbox.all().len() == 2
+    }
+}
+
+test "mail goes to the API of a provider" {
+    provide { http.Client.Stub(.empty()), exudate.Mailer.Resend("key-1") } {
+        http.ClientStubCtrl.on_post("/emails", 200, "{\"id\":\"m-1\"}")
+        assert exudate.Mailer.send(letter())? == "m-1"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://api.resend.com/emails"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer key-1")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/emails", 422, "{\"message\":\"no\"}")
+        let r = try exudate.Mailer.send(letter())
+        assert r.err() is .Some(exudate.MailFailed.Refused { status: 422, .. })
+    }
+    provide { http.Client.Stub(.empty()), exudate.Mailer.Postmark("t") } {
+        http.ClientStubCtrl.on_post("/email", 200, "{\"MessageID\":\"p-1\"}")
+        assert exudate.Mailer.send(letter())? == "p-1"
+    }
+}
+
+test "names of stored files cannot leave the folder" {
+    for bad in ["", "/etc/passwd", "../a", "a/../b", "a//b", "a/", ".hidden", "a/.b", "a\\b", "c:a", "a b", "nul", "NUL.txt", "com1.log", "a.", "a\u{0}"] {
+        assert !exudate.is_storage_name(bad)
+    }
+    for good in ["a", "a.txt", "2026/12/photo_1-2.jpg", "common.txt", "null"] { assert exudate.is_storage_name(good) }
+}
+
+test "files are stored and read back" {
+    provide { exudate.Storage.Memory(10) } {
+        exudate.Storage.put("a", [1, 2, 3])?
+        assert exudate.Storage.get("a")? == .Some([1u8, 2, 3])
+        exudate.Storage.put("a", [1, 2, 3, 4, 5, 6, 7, 8, 9])?
+        assert (try exudate.Storage.put("b", [1, 2])).is_err()
+        assert exudate.Storage.remove("a")?
+        assert !exudate.Storage.remove("a")?
+        exudate.Storage.put("b", [1, 2])?
+    }
+    provide { std.sys.Host } {
+        let dir = fresh_dir()?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        provide { exudate.Storage.Folder(dir.clone()) } {
+            assert exudate.Storage.get("x/y.txt")? is .None
+            exudate.Storage.put("x/y.txt", [1, 2, 3])?
+            exudate.Storage.put("x/y.txt", [4])?
+            assert exudate.Storage.get("x/y.txt")? == .Some([4u8])
+            assert (try exudate.Storage.get("../y")).is_err()
+            assert exudate.Storage.remove("x/y.txt")?
+            assert exudate.Storage.get("x/y.txt")? is .None
+            assert std.sys.Fs.list(dir)?.len() == 1
+        }
+    }
+}
+
+test "a signed link opens one file for a while" {
+    let signer = exudate.kit.Signer.new("files", ["a secret that is long enough for it"])?
+    let link = exudate.signed_path(signer, "/files", "a.txt", 2000)
+    let signature = link.split("signature=")[1].clone()
+    provide { std.sys.Clock.Test, exudate.Storage.Memory(100) } {
+        exudate.Storage.put("a.txt", [1])?
+        exudate.Storage.put("b.txt", [2])?
+        std.sys.Clock.TestControl.advance(std.time.seconds(1000))
+        assert exudate.open_signed(signer, "a.txt", 2000, signature)? == .Some([1u8])
+        assert exudate.open_signed(signer, "b.txt", 2000, signature)? is .None
+        assert exudate.open_signed(signer, "a.txt", 2001, signature)? is .None
+        std.sys.Clock.TestControl.advance(std.time.seconds(1000))
+        assert exudate.open_signed(signer, "a.txt", 2000, signature)? is .None
+    }
+}
+
+test "tasks come due once, however late" {
+    let minute: i64 = 60_000_000_000
+    let t = exudate.Timetable.new()
+    t.add("often", "*/5 * * * *", 0)?
+    t.add("daily", "30 1 * * *", 0)?
+    assert (try t.add("bad", "61 * * * *", 0)).is_err()
+    assert t.next() == .Some(5 * minute)
+    assert t.due(4 * minute).len() == 0
+    assert t.due(5 * minute) == ["often"]
+    assert t.due(5 * minute).len() == 0
+    assert t.due(100 * minute) == ["often", "daily"]
+    assert t.next() == .Some(105 * minute)
+}
+
+test "webhooks are signed, and a busy receiver is tried again" {
+    let secret = "whsec_${std.enc.base64_str("0123456789abcdef0123456789abcdef", .Standard)}"
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1000))
+        http.ClientStubCtrl.on_post("/in", 200, "")
+        assert exudate.send_webhook("https://a.example/in", secret, "m1", "{\"a\":1}") == .Delivered
+        let sent = http.ClientStubCtrl.requests()
+        let signature = sent[0].headers.get("webhook-signature") ?? ""
+        assert exudate.kit.webhook_signed(secret, "m1", "1000", "{\"a\":1}", signature, 1000)
+        assert !exudate.kit.webhook_signed(secret, "m1", "1000", "{\"a\":2}", signature, 1000)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/in", 503, "")
+        assert exudate.send_webhook("https://a.example/in", secret, "m1", "{}") is .TryAgain { .. }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/in", 410, "")
+        assert exudate.send_webhook("https://a.example/in", secret, "m1", "{}") == exudate.Delivery.Refused { status: 410 }
+        assert exudate.send_webhook("https://a.example/in", "nope", "m1", "{}") == .BadSecret
+    }
+}
+
+test "the test browser keeps cookies" {
+    provide { std.sys.Host, exudate.Session.Live, exudate.MemorySessions(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
+        let b = exudate.Browser.new()?
+        let _ = b.get("/add")
+        let _ = b.get("/add")
+        assert b.get("/show").body_text()? == "- xx"
+        let other = exudate.Browser.new()?
+        assert other.get("/show").body_text()? == "- -"
+        let _ = b.get("/logout")
+        assert b.get("/show").body_text()? == "- -"
+    }
+}
+
+test "files are served from a folder and nowhere else" {
+    provide { std.sys.Host } {
+        let dir = fresh_dir()?
+        defer { std.sys.Fs.remove_tree(dir) catch { _ => {} } }
+        let cfg = exudate.FilesConfig { folder: "$dir/public", at: "/assets", fallback: "index.html" }
+        provide { exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Files(cfg.clone()) } {
+            std.sys.Fs.make_dir_all("$dir/public/css")?
+            std.sys.Fs.write("$dir/public/css/a.css", std.bytes.of_str("b{}"))?
+            std.sys.Fs.write("$dir/public/index.html", std.bytes.of_str("<p>"))?
+            std.sys.Fs.write("$dir/secret.txt", std.bytes.of_str("s"))?
+            let r = get("/assets/css/a.css")
+            assert r.status == 200
+            assert body(r) == "b{}"
+            assert r.content_type.starts_with("text/css")
+            assert get("/assets/css/a.css", "If-None-Match: ${r.header("ETag") ?? ""}\r\n").status == 304
+            for bad in ["/assets/../secret.txt", "/assets/..%2fsecret.txt", "/assets/%2e%2e/secret.txt", "/assets/..%5csecret.txt", "/assets/css/..\\..\\..\\secret.txt", "/assets//secret.txt"] {
+                assert !body(get(bad)).starts_with("s")
+                assert get(bad).status >= 400 || get(bad).status == 301
+            }
+            assert get("/assets/none").status == 404
+            assert body(get("/assets/some/page", "Accept: text/html\r\n")) == "<p>"
+            assert get("/css/a.css").status == 404
+            assert get("/notes").status == 200
+        }
+    }
+}

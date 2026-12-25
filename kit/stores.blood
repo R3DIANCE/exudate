@@ -1,0 +1,55 @@
+/// What stores for sessions and idempotency keys have to do. `exudate` has stores in memory,
+/// `exudate.data` has them in a database.
+namespace exudate.kit
+
+@derive(std.Json, Eq, Show)
+pub struct SessionValue { pub key: str, pub value: str }
+
+/// What a store keeps for one session. Times are in seconds since 1970.
+@derive(std.Json, Eq, Show)
+pub struct SessionRecord {
+    pub values: Vec<SessionValue>,
+    pub started: u64,
+    pub saved: u64,
+}
+
+/// The store did not answer.
+@derive(Eq, Show)
+pub struct StoreFailed { pub reason: str }
+
+/// Where sessions are kept. Keys are hashes of the ids, so what is in the store cannot be used to
+/// take over a session.
+pub service SessionStore {
+    fn load(key: str, now: u64) -> Option<SessionRecord> fails { StoreFailed }
+    fn save(key: str, move record: SessionRecord, expires: u64, now: u64) fails { StoreFailed }
+    fn drop(key: str) fails { StoreFailed }
+}
+
+/// A reply in a form that can be stored.
+@derive(std.Json, Eq, Show)
+pub struct SavedReply {
+    pub status: u16,
+    pub content_type: str,
+    pub headers: str,
+    /// Base64.
+    pub body: str,
+}
+
+/// What a store knows about an idempotency key.
+pub enum OnceState {
+    /// Nothing: the request may run, and the key is now taken.
+    New,
+    /// The first request with the key is still running.
+    Running,
+    /// The key was used for another request.
+    Other,
+    Done(SavedReply),
+}
+
+/// Where `exudate.Once` remembers keys.
+pub service OnceStore {
+    fn begin(key: str, print: str, expires: u64, now: u64) -> OnceState fails { StoreFailed }
+    fn finish(key: str, move reply: SavedReply) fails { StoreFailed }
+    /// Frees the key, so that the request can be tried again.
+    fn abandon(key: str) fails { StoreFailed }
+}

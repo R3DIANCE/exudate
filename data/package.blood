@@ -1,0 +1,20 @@
+/// Sessions, idempotency keys, background jobs with an outbox, locks and resumable workflows in an
+/// SQLite or PostgreSQL database, on top of Blood's `sql`. Works with the web framework
+/// exudate or without it.
+Package {
+    name: "exudate.data"
+    version: "0.1.0"
+    caps: [.Clock]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "exudate.kit" }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    batches: [
+        Batch { name: "data", include: ["data/*.blood"], exclude: ["data/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["data/*_tests.blood"] }
+    ]
+}

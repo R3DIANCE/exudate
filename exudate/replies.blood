@@ -174,18 +174,8 @@ priv fn shareable(r: http.Response) -> bool {
     !(c.contains("private") || c.contains("no-store") || c.contains("no-cache"))
 }
 
-/// A reply in a form that can be stored.
-@derive(std.Json, Eq, Show)
-pub struct SavedReply {
-    pub status: u16,
-    pub content_type: str,
-    pub headers: str,
-    /// Base64.
-    pub body: str,
-}
-
-pub fn SavedReply.of(r: http.Response) -> SavedReply {
-    SavedReply {
+priv fn saved_reply(r: http.Response) -> exudate.kit.SavedReply {
+    exudate.kit.SavedReply {
         status: r.status,
         content_type: r.content_type.clone(),
         headers: without_cookies(r.headers),
@@ -193,7 +183,7 @@ pub fn SavedReply.of(r: http.Response) -> SavedReply {
     }
 }
 
-pub fn SavedReply.reply(s: SavedReply) -> http.Response {
+priv fn restored(s: exudate.kit.SavedReply) -> http.Response {
     let bytes = std.enc.base64_decode_vec(s.body, .Standard) catch { _ => return problem(500, "") }
     http.Response { status: s.status, content_type: s.content_type.clone(), headers: s.headers.clone(), body: .Bytes(move bytes) }
 }
@@ -206,45 +196,26 @@ priv fn without_cookies(headers: str) -> str {
     out
 }
 
-/// What a store knows about an idempotency key.
-pub enum OnceState {
-    /// Nothing: the request may run, and the key is now taken.
-    New,
-    /// The first request with the key is still running.
-    Running,
-    /// The key was used for another request.
-    Other,
-    Done(SavedReply),
-}
-
-/// Where [[Once]] remembers keys.
-pub service OnceStore {
-    fn begin(key: str, print: str, expires: u64, now: u64) -> OnceState fails { StoreFailed }
-    fn finish(key: str, move reply: SavedReply) fails { StoreFailed }
-    /// Frees the key, so that the request can be tried again.
-    fn abandon(key: str) fails { StoreFailed }
-}
-
-priv struct OnceEntry { print: str, expires: u64, reply: Option<SavedReply> = .None }
+priv struct OnceEntry { print: str, expires: u64, reply: Option<exudate.kit.SavedReply> = .None }
 
 /// Keys in memory, at most `room`. When it is full and nothing has expired, new keys are refused
 /// rather than old ones forgotten: forgetting one could run a payment twice.
-pub layer OnceStore.Memory(room: u64): OnceStore {
+pub layer MemoryOnce(room: u64): exudate.kit.OnceStore {
     let known: std.sync.Mutex<Map<str, OnceEntry>> = std.sync.Mutex.new<Map<str, OnceEntry>>(Map.new<str, OnceEntry>())
-    fn begin(key: str, print: str, expires: u64, now: u64) -> OnceState fails { StoreFailed } {
-        let state: Option<OnceState> = known.with { mut m => once_begin(mut m, room, key, print, expires, now) }
-        state ?? fail StoreFailed { reason: "too many keys" }
+    fn begin(key: str, print: str, expires: u64, now: u64) -> exudate.kit.OnceState fails { exudate.kit.StoreFailed } {
+        let state: Option<exudate.kit.OnceState> = known.with { mut m => once_begin(mut m, room, key, print, expires, now) }
+        state ?? fail exudate.kit.StoreFailed { reason: "too many keys" }
     }
-    fn finish(key: str, move reply: SavedReply) fails { StoreFailed } {
+    fn finish(key: str, move reply: exudate.kit.SavedReply) fails { exudate.kit.StoreFailed } {
         known.with { mut m => { if m.remove(key) is .Some(e) { m.insert(key.clone(), OnceEntry { print: e.print.clone(), expires: e.expires, reply: .Some(move reply) }) } } }
     }
-    fn abandon(key: str) fails { StoreFailed } { known.with { mut m => { let _ = m.remove(key) } } }
+    fn abandon(key: str) fails { exudate.kit.StoreFailed } { known.with { mut m => { let _ = m.remove(key) } } }
 }
 
-priv fn once_begin(mut m: Map<str, OnceEntry>, room: u64, key: str, print: str, expires: u64, now: u64) -> Option<OnceState> {
+priv fn once_begin(mut m: Map<str, OnceEntry>, room: u64, key: str, print: str, expires: u64, now: u64) -> Option<exudate.kit.OnceState> {
     if m.get_cloned(key) is .Some(e) && e.expires > now {
         if e.print != print { return .Some(.Other) }
-        return .Some(match e.reply { .Some(r) => OnceState.Done(r.clone()), .None => OnceState.Running })
+        return .Some(match e.reply { .Some(r) => exudate.kit.OnceState.Done(r.clone()), .None => exudate.kit.OnceState.Running })
     }
     if m.len() >= room { m.retain({ _, e => e.expires > now }) }
     if m.len() >= room { return .None }
@@ -265,7 +236,7 @@ pub struct OnceConfig {
 /// first is running. A reply of 500 and above is not kept, so the client can try again.
 ///
 /// Keys belong to the caller. Place it before the sign-in layers in `provide`.
-pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, OnceStore, std.sys.Clock } {
+pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, exudate.kit.OnceStore, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let applies = (req.method() == .Post || req.method() == .Patch) && cfg.paths.cover(req.path())
@@ -280,18 +251,18 @@ pub layer Once(move cfg: OnceConfig): http.App needs { http.App, Visit, OnceStor
         let key = std.enc.hex_32(std.crypto.sha256("${who.len()}:$who$given"))
         let print = fingerprint(req)
         let now = now_secs()
-        let state = OnceStore.begin(key, print, now + cfg.ttl, now) catch { _ => return problem(503, "Try again later.") }
+        let state = exudate.kit.OnceStore.begin(key, print, now + cfg.ttl, now) catch { _ => return problem(503, "Try again later.") }
         match state {
-            .Done(saved) => return saved.reply().with_added_header("Idempotent-Replayed", "true"),
+            .Done(saved) => return restored(saved).with_added_header("Idempotent-Replayed", "true"),
             .Running => return problem(409, "The first request with this Idempotency-Key is still running."),
             .Other => return problem(422, "This Idempotency-Key was used for another request."),
             .New => {}
         }
         let r = http.App.handle(mut req)
         if r.status >= 500 {
-            OnceStore.abandon(key) catch { _ => {} }
+            exudate.kit.OnceStore.abandon(key) catch { _ => {} }
         } else {
-            OnceStore.finish(key, SavedReply.of(r)) catch { _ => return problem(503, "The reply could not be stored.") }
+            exudate.kit.OnceStore.finish(key, saved_reply(r)) catch { _ => return problem(503, "The reply could not be stored.") }
         }
         r
     }

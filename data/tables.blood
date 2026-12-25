@@ -1,0 +1,86 @@
+/// The tables of this package, and what `exudate` stores in them.
+namespace exudate.data
+
+/// Creates the tables. Put them among your own migrations; `version` is a number no other uses.
+pub fn migration(version: i64) -> sql.Migration {
+    sql.Migration { version, name: "exudate", up: SCHEMA }
+}
+
+/// Plain enough for SQLite and PostgreSQL alike.
+priv const SCHEMA: str = "CREATE TABLE exudate_sessions(id TEXT PRIMARY KEY, body TEXT NOT NULL, expires BIGINT NOT NULL);
+CREATE INDEX exudate_sessions_expires ON exudate_sessions(expires);
+CREATE TABLE exudate_once(id TEXT PRIMARY KEY, print TEXT NOT NULL, expires BIGINT NOT NULL, reply TEXT);
+CREATE INDEX exudate_once_expires ON exudate_once(expires);
+CREATE TABLE exudate_jobs(id TEXT PRIMARY KEY, queue TEXT NOT NULL, body TEXT NOT NULL, due BIGINT NOT NULL, tries BIGINT NOT NULL, held_by TEXT NOT NULL, failed BIGINT NOT NULL, reason TEXT NOT NULL);
+CREATE INDEX exudate_jobs_due ON exudate_jobs(queue, failed, due);
+CREATE TABLE exudate_locks(name TEXT PRIMARY KEY, owner TEXT NOT NULL, until BIGINT NOT NULL);
+CREATE TABLE exudate_steps(run TEXT NOT NULL, step TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(run, step))"
+
+priv fn failed(e: sql.Error) -> exudate.kit.StoreFailed { exudate.kit.StoreFailed { reason: "$e" } }
+
+/// Sessions for `exudate.Sessions`, shared by every server on the database.
+pub layer SqlSessions: exudate.kit.SessionStore needs { sql.Db } {
+    fn load(key: str, now: u64) -> Option<exudate.kit.SessionRecord> fails { exudate.kit.StoreFailed } {
+        let body = sql"SELECT body FROM exudate_sessions WHERE id = $key AND expires > $now".scalar_opt<str>() catch { e => fail failed(e) }
+        match body {
+            .Some(b) => try { .Some(std.json.decode<exudate.kit.SessionRecord>(b)?) } catch { _ => .None },
+            .None => .None,
+        }
+    }
+    fn save(key: str, move record: exudate.kit.SessionRecord, expires: u64, now: u64) fails { exudate.kit.StoreFailed } {
+        let body = std.json.encode(record)
+        let _ = sql"INSERT INTO exudate_sessions(id, body, expires) VALUES($key, $body, $expires) ON CONFLICT(id) DO UPDATE SET body = excluded.body, expires = excluded.expires".exec() catch { e => fail failed(e) }
+    }
+    fn drop(key: str) fails { exudate.kit.StoreFailed } {
+        let _ = sql"DELETE FROM exudate_sessions WHERE id = $key".exec() catch { e => fail failed(e) }
+    }
+}
+
+/// Idempotency keys for `exudate.Once`, so that a request sent to two servers still runs once.
+///
+/// When a server dies in the middle, its key stays taken until it expires: nobody can know whether
+/// the work was done.
+pub layer SqlOnce: exudate.kit.OnceStore needs { sql.Db } {
+    fn begin(key: str, print: str, expires: u64, now: u64) -> exudate.kit.OnceState fails { exudate.kit.StoreFailed } {
+        begin_once(key, print, expires, now) catch { e => fail failed(e) }
+    }
+    fn finish(key: str, move reply: exudate.kit.SavedReply) fails { exudate.kit.StoreFailed } {
+        let text = std.json.encode(reply)
+        let _ = sql"UPDATE exudate_once SET reply = $text WHERE id = $key".exec() catch { e => fail failed(e) }
+    }
+    fn abandon(key: str) fails { exudate.kit.StoreFailed } {
+        let _ = sql"DELETE FROM exudate_once WHERE id = $key AND reply IS NULL".exec() catch { e => fail failed(e) }
+    }
+}
+
+@derive(sql.Row)
+priv struct OnceRow { print: str, reply: Option<str> }
+
+priv fn begin_once(key: str, print: str, expires: u64, now: u64) -> exudate.kit.OnceState needs { sql.Db } fails { sql.Error } {
+    // One statement takes the key, so of two servers only one gets it.
+    let taken = sql"INSERT INTO exudate_once(id, print, expires, reply) VALUES($key, $print, $expires, NULL) ON CONFLICT(id) DO UPDATE SET print = excluded.print, expires = excluded.expires, reply = NULL WHERE exudate_once.expires <= $now".exec()?
+    if taken > 0 { return .New }
+    let row = sql"SELECT print, reply FROM exudate_once WHERE id = $key".query_opt<OnceRow>()?
+    match row {
+        .None => .Running,
+        .Some(r) => {
+            if r.print != print { return .Other }
+            match r.reply {
+                .None => .Running,
+                .Some(text) => {
+                    let saved = std.json.decode<exudate.kit.SavedReply>(text) catch { _ => return .Running }
+                    .Done(saved)
+                }
+            }
+        }
+    }
+}
+
+/// Deletes what has expired: sessions, idempotency keys and locks. Call it now and then. Returns how
+/// many rows went.
+pub fn clean_up(now: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let a = sql"DELETE FROM exudate_sessions WHERE expires <= $now".exec()?
+    let b = sql"DELETE FROM exudate_once WHERE expires <= $now".exec()?
+    let c = sql"DELETE FROM exudate_locks WHERE until <= $now".exec()?
+    (a + b + c).to_u64()
+}

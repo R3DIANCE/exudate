@@ -1,0 +1,178 @@
+/// Layers that watch. Place them around everything else but `exudate.Requests`.
+namespace exudate.observe
+
+pub struct AccessLogConfig {
+    pub target: str = "http.access",
+    pub paths: exudate.Paths = exudate.Paths { except: ["/livez", "/readyz"] },
+}
+
+/// Writes one line per request to `std.Log`: method, path, route, status, time, size, id and caller.
+/// Errors from 500 on are `Error`, others `Info`.
+///
+/// The query is left out, because secrets end up there. A path can hold some too, so give links that
+/// sign people in a query instead.
+pub layer AccessLog(move cfg: AccessLogConfig): http.App needs { http.App, exudate.Visit, std.Log, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+        let _ = exudate.Visit.take_last_caller()
+        let method = http.method_name(req.method())
+        let path = std.text.from_utf8_lossy(req.path())
+        let route = route_name(req)
+        let from = std.sys.Clock.now()
+        let r = http.App.handle(mut req)
+        let level = if r.status >= 500 { std.log.Level.Error } else { std.log.Level.Info }
+        if std.Log.enabled(level, cfg.target) {
+            let took = std.sys.Clock.now() - from
+            let id = exudate.Visit.id()
+            let who = exudate.Visit.take_last_caller()
+            std.Log.emit(level, cfg.target, .None, "$method $path ${r.status}", [
+                .Str("method", method), .Str("path", path), .Str("route", route), .Uint("status", r.status.to_u64()),
+                .Uint("us", took / 1_000), .Uint("bytes", r.body.len()), .Str("id", id), .Str("caller", who),
+            ])
+        }
+        r
+    }
+}
+
+/// The pattern of the route, such as `/notes/{id}`. There are few of these, while paths are endless.
+priv fn route_name(req: http.Request) -> str {
+    match req.route_pattern() { .Some(p) => if p.len > 0 { p.to_owned() } else { "other" }, .None => "other" }
+}
+
+/// Counts for Prometheus.
+pub service Meters {
+    fn record(method: str, route: str, status: u16, ns: u64)
+    /// All metrics in the OpenMetrics format.
+    fn text() -> str
+    /// To add metrics of your own, from Blood's `metrics` package. Close it when they are added.
+    fn registry() -> metrics.Registry
+}
+
+/// `prefix` goes before each name and may be empty.
+pub layer Meters.Live(prefix: str): Meters fails { metrics.Error } {
+    let all: metrics.Registry = registry_named(prefix)?
+    defer metrics.Registry.close(move all)
+    let requests: metrics.CounterVec = request_counter(all)?
+    defer metrics.CounterVec.close(move requests)
+    let times: metrics.HistogramVec = request_times(all)?
+    defer metrics.HistogramVec.close(move times)
+    fn record(method: str, route: str, status: u16, ns: u64) {
+        // These fail only for a wrong number of labels.
+        requests.inc([method.clone(), route.clone(), "$status"]) ?? ()
+        times.observe([method.clone(), route.clone()], ns.to_f64() / 1_000_000_000.0) ?? ()
+    }
+    fn text() -> str { all.export_openmetrics() }
+    fn registry() -> metrics.Registry { all.share() }
+}
+
+priv fn registry_named(prefix: str) -> metrics.Registry fails { metrics.Error } {
+    if prefix.len() == 0 { metrics.Registry.new() } else { metrics.Registry.with_prefix(prefix)? }
+}
+
+priv fn request_counter(r: metrics.Registry) -> metrics.CounterVec fails { metrics.Error } {
+    let v = metrics.CounterVec.new(["method", "route", "status"])?
+    errdefer v.close()
+    r.register_counter_vec("http_requests", "Requests answered.", v)?
+    v
+}
+
+priv fn request_times(r: metrics.Registry) -> metrics.HistogramVec fails { metrics.Error } {
+    let v = metrics.HistogramVec.with_default_buckets(["method", "route"])?
+    errdefer v.close()
+    r.register_histogram_vec("http_request_seconds", "Time to answer.", v)?
+    v
+}
+
+pub struct MeasuredConfig {
+    pub path: str = "/metrics",
+    /// When set, `path` asks for it as a bearer token. The numbers tell strangers a lot, so set it, or
+    /// keep the path from the outside.
+    pub token: str = "",
+}
+
+/// Counts and times every request by method, route and status, and serves the numbers.
+pub layer Measured(move cfg: MeasuredConfig): http.App needs { http.App, Meters, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let wanted: [u8] = cfg.path
+        if req.method() == .Get && wanted.len > 0 && req.path() == wanted {
+            if cfg.token.len() > 0 && !std.crypto.ct_eq(std.crypto.sha256(req.bearer() ?? ""), std.crypto.sha256(cfg.token)) {
+                return http.problem(401, "").with_header("WWW-Authenticate", "Bearer")
+            }
+            return http.Response.text(200, Meters.text()).with_content_type("application/openmetrics-text; version=1.0.0; charset=utf-8")
+        }
+        let method = http.method_name(req.method())
+        let route = route_name(req)
+        let from = std.sys.Clock.now()
+        let r = http.App.handle(mut req)
+        Meters.record(method, route, r.status, std.sys.Clock.now() - from)
+        r
+    }
+}
+
+/// The spans waiting to be sent.
+pub service Spans {
+    fn add(move span: otel.SpanData)
+    fn waiting() -> u64
+    /// The span of the current request, to pass on in calls to other services:
+    /// `otel.inject_trace_context(mut request.headers, Spans.current())`.
+    fn current() -> otel.SpanContext
+    fn enter(ctx: otel.SpanContext)
+    fn queue() -> otel.SharedBatchProcessor
+}
+
+/// Keeps up to 2048 spans. When nobody sends them, new ones are dropped.
+pub layer Spans.Live(move service_name: str): Spans {
+    let kept: otel.SharedBatchProcessor = span_queue(service_name)
+    defer otel.SharedBatchProcessor.release(move kept)
+    let now: std.sync.Mutex<otel.SpanContext> = std.sync.Mutex.new<otel.SpanContext>(otel.SpanContext.invalid())
+    fn add(move span: otel.SpanData) { let _ = kept.on_end(move span) }
+    fn waiting() -> u64 { kept.len() }
+    fn current() -> otel.SpanContext { now.with { n => n.clone() } }
+    fn enter(ctx: otel.SpanContext) { now.with { mut n => n = ctx.clone() } }
+    fn queue() -> otel.SharedBatchProcessor { kept.share() }
+}
+
+priv fn span_queue(service_name: str) -> otel.SharedBatchProcessor {
+    otel.SharedBatchProcessor.new(otel.Resource.with_service_name(service_name))
+}
+
+/// Makes a span of every request, as a child of the caller's when it sends `traceparent`. `config` has
+/// the sampler, so that a busy server can trace a part only.
+///
+/// Send them with `otel.OtlpHttpExporter.flush_shared_batch` and `Spans.queue()`, from a task next to
+/// the server.
+pub layer Traced(move config: otel.TracerConfig): http.App needs { http.App, Spans, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let tracer: std.sync.Mutex<otel.Tracer> = tracer_of(config)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let parent = otel.extract_trace_context_from_str(req.header("traceparent") ?? "", req.header("tracestate") ?? "") ?? otel.SpanContext.invalid()
+        let method = http.method_name(req.method())
+        let route = route_name(req)
+        let start = wall()
+        let span = tracer.with { mut t => t.start_span("$method $route", .Server, parent, start) }
+        Spans.enter(span.context)
+        span.set_str("http.request.method", method)
+        span.set_str("http.route", route)
+        span.set_str("url.path", std.text.from_utf8_lossy(req.path()))
+        let r = http.App.handle(mut req)
+        span.set_int("http.response.status_code", r.status.to_i64())
+        if r.status >= 500 { span.set_status(.Error) }
+        if span.finish(wall()) is .Some(done) { Spans.add(done) }
+        Spans.enter(otel.SpanContext.invalid())
+        r
+    }
+}
+
+priv fn wall() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { ns.to_u64() } else { 0 }
+}
+
+priv fn tracer_of(config: otel.TracerConfig) -> std.sync.Mutex<otel.Tracer> needs { std.sys.Random } fails { std.os.Errno } {
+    let t = otel.Tracer.new(config.clone())?
+    std.sync.Mutex.new<otel.Tracer>(move t)
+}

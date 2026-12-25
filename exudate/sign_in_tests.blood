@@ -118,7 +118,7 @@ fn cookie(r: http.Response) -> str {
 }
 
 test "a session lives behind a cookie and gets a new id at sign in" {
-    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Session.Live, exudate.SessionStore.Memory(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 1000 }) } {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Session.Live, exudate.MemorySessions(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 1000 }) } {
         std.sys.Clock.TestControl.advance(std.time.seconds(1000))
         assert get("/show").header("Set-Cookie") is .None
         let first = get("/add")
@@ -145,7 +145,7 @@ test "a session lives behind a cookie and gets a new id at sign in" {
 }
 
 test "a session ends when unused, and in any case after its longest time" {
-    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Session.Live, exudate.SessionStore.Memory(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 350 }) } {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, exudate.Session.Live, exudate.MemorySessions(100), Shop, exudate.Sessions(exudate.SessionsConfig { idle: 100, longest: 350 }) } {
         std.sys.Clock.TestControl.advance(std.time.seconds(1000))
         let c = cookie(get("/add"))
         for _ in 0..4 {
@@ -161,7 +161,7 @@ test "a session ends when unused, and in any case after its longest time" {
 }
 
 test "the memory for sessions is bounded" {
-    provide { std.sys.Host, exudate.Session.Live, exudate.SessionStore.Memory(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
+    provide { std.sys.Host, exudate.Session.Live, exudate.MemorySessions(10), Shop, exudate.Sessions(exudate.SessionsConfig {}) } {
         let first = cookie(get("/add"))
         let last = ""
         for _ in 0..50 { last = cookie(get("/add")) }

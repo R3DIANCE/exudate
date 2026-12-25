@@ -1,0 +1,75 @@
+namespace exudate_observe_tests
+
+@derive(http.Api)
+service Api {
+    @http.get(path: "/users/{id}")
+    fn user(id: u64) -> str fails { std.NotFound }
+    @http.get(path: "/broken")
+    fn broken() -> str fails { std.sys.IoError }
+}
+
+layer ApiLive: Api needs { exudate.observe.Spans } {
+    fn user(id: u64) -> str fails { std.NotFound } {
+        if id == 0 { fail std.NotFound {} }
+        exudate.observe.Spans.current().trace_id.to_hex()
+    }
+    fn broken() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
+}
+
+test "every request is logged, without its query" {
+    let ring = log.Ring.Buffer.new(16)
+    defer ring.close()
+    let keys = exudate.kit.ApiKeys.new()
+    keys.add(exudate.kit.ApiKeys.hash("k"), exudate.kit.KeyInfo { owner: "robot" })
+    provide {
+        std.sys.Host, std.Log.Null, log.Ring(ring), exudate.Visit.Live, exudate.observe.Spans.Live("t"), ApiLive, Api.Http.App,
+        exudate.Keys(keys.clone(), exudate.KeysConfig {}), exudate.observe.AccessLog(exudate.observe.AccessLogConfig {}), exudate.Requests(exudate.RequestsConfig {}),
+    } {
+        let r = http.call(.Get, "/users/7?token=secret", "X-Api-Key: k\r\n")
+        let _ = http.call(.Get, "/broken")
+        let all = ring.snapshot()
+        assert all.len() == 2
+        assert all[0].msg == "GET /users/7 200"
+        let shown = "${all[0]}"
+        assert shown.contains("/users/{id}") && shown.contains("robot") && !shown.contains("secret")
+        assert shown.contains(r.header("X-Request-Id") ?? "?")
+        assert all[1].level == .Error
+        assert !"${all[1]}".contains("robot")
+    }
+}
+
+test "requests are counted by route" {
+    provide {
+        std.sys.Host, exudate.observe.Spans.Live("t"), ApiLive, Api.Http.App,
+        exudate.observe.Meters.Live("app"), exudate.observe.Measured(exudate.observe.MeasuredConfig { token: "t0k" }),
+    } {
+        for i in 0..5u64 { let _ = http.call(.Get, "/users/$i") }
+        let _ = http.call(.Get, "/no/such/${"x".repeat(50)}")
+        assert http.call(.Get, "/metrics").status == 401
+        assert http.call(.Get, "/metrics", "Authorization: Bearer nope\r\n").status == 401
+        let text = std.text.from_utf8_lossy(http.call(.Get, "/metrics", "Authorization: Bearer t0k\r\n").body.as_bytes())
+        assert text.contains("app_http_requests_total{method=\"GET\",route=\"/users/{id}\",status=\"200\"} 4")
+        assert text.contains("route=\"/users/{id}\",status=\"404\"} 1")
+        assert text.contains("route=\"other\"") && !text.contains("xxxx")
+        assert text.contains("app_http_request_seconds_count")
+    }
+}
+
+test "a request continues the trace of its caller" {
+    provide { std.sys.Host, exudate.observe.Spans.Live("shop"), ApiLive, Api.Http.App, exudate.observe.Traced(otel.TracerConfig {}) } {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+        let r = http.call(.Get, "/users/7", "traceparent: 00-$trace-00f067aa0ba902b7-01\r\n")
+        assert std.text.from_utf8_lossy(r.body.as_bytes()) == trace
+        let _ = http.call(.Get, "/broken")
+        let _ = http.call(.Get, "/users/7", "traceparent: 00-$trace-00f067aa0ba902b7-00\r\n")
+        assert exudate.observe.Spans.waiting() == 2
+        let queue = exudate.observe.Spans.queue()
+        defer queue.release()
+        let spans = queue.drain_all()
+        assert spans[0].name == "GET /users/{id}"
+        assert spans[0].context.trace_id.to_hex() == trace
+        assert spans[0].parent_span_id.to_hex() == "00f067aa0ba902b7"
+        assert spans[1].status.code == .Error
+        assert !exudate.observe.Spans.current().is_valid()
+    }
+}

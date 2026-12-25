@@ -1,0 +1,43 @@
+/// A client for tests that behaves like a browser: it keeps cookies.
+namespace exudate
+
+/// Calls the app in the same process, without a socket.
+///
+///     let b = exudate.Browser.new()?
+///     b.post("/login", "user=ada")
+///     assert b.get("/me").status == 200
+pub struct Browser {
+    priv jar: http.CookieJar,
+    /// Sent with every request.
+    pub headers: Vec<(str, str)> = [],
+    pub host: str = "app.example",
+}
+
+pub fn Browser.new() -> Browser needs { std.sys.Random } fails { std.sys.IoError } { Browser { jar: http.CookieJar.new()? } }
+
+pub fn Browser.get(mut b: Browser, target: str) -> http.TestRes needs { http.App, std.sys.Clock } { b.send(http.TestReq.get(target)) }
+
+/// Sends a form.
+pub fn Browser.post(mut b: Browser, target: str, form: str) -> http.TestRes needs { http.App, std.sys.Clock } {
+    b.send(http.TestReq.post(target).body_text(form).header("Content-Type", "application/x-www-form-urlencoded"))
+}
+
+pub fn Browser.post_json<T: std.Json>(mut b: Browser, target: str, value: T) -> http.TestRes needs { http.App, std.sys.Clock } {
+    b.send(http.TestReq.post(target).json(value))
+}
+
+/// Sends any request, with the cookies and headers of this browser.
+pub fn Browser.send(mut b: Browser, move req: http.TestReq) -> http.TestRes needs { http.App, std.sys.Clock } {
+    let full = std.text.from_utf8_lossy(req.req_target())
+    let end = std.text.find(full, "?") ?? full.len()
+    let path = full[..end].clone()
+    let now = now_secs().to_i64()
+    let r = req.host(b.host)
+    for i in 0..b.headers.len() { r = r.header(b.headers[i].0, b.headers[i].1) }
+    if b.jar.cookie_header(b.host, path, true, now) is .Some(c) { r = r.header("Cookie", c) }
+    let answer = http.call_req(r)
+    for line in answer.headers_all("Set-Cookie") { let _ = b.jar.store_set_cookie(b.host, path, true, line, now) }
+    answer
+}
+
+pub fn Browser.forget_cookies(mut b: Browser) { b.jar.clear() }

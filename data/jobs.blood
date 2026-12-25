@@ -1,0 +1,124 @@
+/// Work that must not get lost: jobs, locks and workflows.
+namespace exudate.data
+
+/// How the jobs of a queue are tried.
+pub struct JobRules {
+    /// After this many tries a job is set aside.
+    pub tries: u64 = 5,
+    /// Seconds a worker may take. After that the job is given to another one, so a job can run twice.
+    pub lease: u64 = 60,
+    /// Seconds before the second try. Each further wait is twice as long, an hour at most.
+    pub wait: u64 = 5,
+}
+
+/// A job a worker holds.
+@derive(Eq, Show)
+pub struct Job {
+    /// The same on every try. Use it to notice that the work was already done.
+    pub id: str,
+    pub queue: str,
+    pub body: str,
+    /// 1 on the first try.
+    pub tries: u64,
+    priv held_by: str,
+}
+
+/// Adds a job, due at `due` in seconds since 1970. `id` must be new; adding one again does nothing and
+/// returns false.
+///
+/// Inside `provide { sql.InTx(tx.id()) }` the job exists only if the transaction commits. So an order
+/// and the mail about it are saved both or not at all, which is known as an outbox.
+pub fn add_job(id: str, queue: str, body: str, due: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO exudate_jobs(id, queue, body, due, tries, held_by, failed, reason) VALUES($id, $queue, $body, $due, 0, '', 0, '') ON CONFLICT(id) DO NOTHING".exec()? > 0
+}
+
+@derive(sql.Row)
+priv struct JobRow { id: str, body: str, tries: u64 }
+
+/// Takes the job of `queue` that has been due longest. `worker` must differ for each call, for example
+/// a new `std.Uuid`. Several workers and servers may do this at the same time.
+pub fn claim_job(queue: str, worker: str, now: u64, rules: JobRules = JobRules {}) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    let tries = std.num.max(rules.tries, 1u64)
+    // A job whose worker vanished on the last try would otherwise come back for ever.
+    let _ = sql"UPDATE exudate_jobs SET failed = 1, held_by = '', reason = 'the worker did not come back' WHERE queue = $queue AND failed = 0 AND held_by <> '' AND due <= $now AND tries >= $tries".exec()?
+    let until = now + std.num.max(rules.lease, 1u64)
+    let row = sql"UPDATE exudate_jobs SET held_by = $worker, due = $until, tries = tries + 1 WHERE failed = 0 AND due <= $now AND id = (SELECT id FROM exudate_jobs WHERE queue = $queue AND failed = 0 AND due <= $now ORDER BY due, id LIMIT 1) RETURNING id, body, tries".returning_opt<JobRow>()?
+    match row {
+        .Some(r) => .Some(Job { id: r.id.clone(), queue: queue.clone(), body: r.body.clone(), tries: r.tries, held_by: worker.clone() }),
+        .None => .None,
+    }
+}
+
+/// The work is done. False when the job was given to somebody else in the meantime.
+pub fn finish_job(j: Job) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM exudate_jobs WHERE id = ${j.id} AND held_by = ${j.held_by}".exec()? > 0
+}
+
+/// The work went wrong: try again later, or set it aside after the last try.
+pub fn fail_job(j: Job, reason: str, now: u64, rules: JobRules = JobRules {}) -> bool needs { sql.Db } fails { sql.Error } {
+    let given_up: i64 = if j.tries >= rules.tries { 1 } else { 0 }
+    let doublings = std.num.min(std.num.max(j.tries, 1u64) - 1, 12u64)
+    let due = now + std.num.min(std.num.min(rules.wait, 3_600u64) << doublings.to_u32(), 3_600u64)
+    let why = start_of(reason, 1_000)
+    sql"UPDATE exudate_jobs SET held_by = '', due = $due, failed = $given_up, reason = $why WHERE id = ${j.id} AND held_by = ${j.held_by}".exec()? > 0
+}
+
+/// At most `most` bytes, cut between characters.
+priv fn start_of(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let end = most
+    while !s.is_char_boundary(end) { end -= 1 }
+    s[..end].clone()
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct FailedJob { pub id: str, pub body: str, pub tries: u64, pub reason: str }
+
+/// The jobs that were set aside.
+pub fn failed_jobs(queue: str, most: u64 = 100) -> Vec<FailedJob> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, body, tries, reason FROM exudate_jobs WHERE queue = $queue AND failed = 1 ORDER BY id LIMIT $most".query_as<FailedJob>()?
+}
+
+/// Gives a job that was set aside all its tries again.
+pub fn retry_job(id: str, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE exudate_jobs SET failed = 0, tries = 0, due = $now, reason = '' WHERE id = $id AND failed = 1".exec()? > 0
+}
+
+/// Takes the lock `name` for `owner` until `now + seconds`, or extends it when `owner` has it already.
+///
+/// A lock of this kind can run out while its owner still works, for example on a stopped machine.
+/// Where that would do harm, check in the same transaction as the work.
+pub fn lock(name: str, owner: str, seconds: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let until = now + seconds
+    sql"INSERT INTO exudate_locks(name, owner, until) VALUES($name, $owner, $until) ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, until = excluded.until WHERE exudate_locks.until <= $now OR exudate_locks.owner = excluded.owner".exec()? > 0
+}
+
+pub fn unlock(name: str, owner: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM exudate_locks WHERE name = $name AND owner = $owner".exec()? > 0
+}
+
+/// One step of a workflow: runs `work` and stores its result, or returns the stored result when the
+/// step was already done. A workflow that is started again after a crash so goes on where it was.
+///
+/// When the process dies between the work and the storing, the step runs again. Make its effects safe
+/// to repeat, for example with an idempotency key made of `run` and `name`.
+pub fn step(run: str, name: str, work: || -> str fails E) -> str needs { sql.Db } fails { sql.Error, E } {
+    if sql"SELECT result FROM exudate_steps WHERE run = $run AND step = $name".scalar_opt<str>()? is .Some(done) { return done }
+    let result = work()?
+    let _ = sql"INSERT INTO exudate_steps(run, step, result) VALUES($run, $name, $result) ON CONFLICT(run, step) DO NOTHING".exec()?
+    sql"SELECT result FROM exudate_steps WHERE run = $run AND step = $name".scalar<str>()?
+}
+
+/// Whether a pause of `seconds` in a workflow is over. The first call starts it. While it is false, end
+/// the run and start it again later, for example as a job.
+pub fn step_wait(run: str, name: str, seconds: u64, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let until = "${now + seconds}"
+    let _ = sql"INSERT INTO exudate_steps(run, step, result) VALUES($run, $name, $until) ON CONFLICT(run, step) DO NOTHING".exec()?
+    let stored = sql"SELECT result FROM exudate_steps WHERE run = $run AND step = $name".scalar<str>()?
+    now >= (std.num.parse_u64(stored) ?? 0)
+}
+
+/// Forgets the steps of a run that is over.
+pub fn forget_run(run: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM exudate_steps WHERE run = $run".exec()?
+}

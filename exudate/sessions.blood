@@ -16,11 +16,8 @@ pub service Session {
     fn swap(move state: SessionState) -> SessionState
 }
 
-@derive(std.Json, Eq, Show)
-pub struct SessionValue { pub key: str, pub value: str }
-
 pub struct SessionState {
-    pub values: Vec<SessionValue> = [],
+    pub values: Vec<exudate.kit.SessionValue> = [],
     pub started: u64 = 0,
     pub changed: bool = false,
     pub renew: bool = false,
@@ -41,8 +38,8 @@ pub layer Session.Live: Session {
             let at: Option<u64> = .None
             for i in 0..s.values.len() { if s.values[i].key == key { at = .Some(i) } }
             match at {
-                .Some(i) => { s.values[i] = SessionValue { key: key.clone(), value: value.clone() } }
-                .None => s.values.push(SessionValue { key: key.clone(), value: value.clone() }),
+                .Some(i) => { s.values[i] = exudate.kit.SessionValue { key: key.clone(), value: value.clone() } }
+                .None => s.values.push(exudate.kit.SessionValue { key: key.clone(), value: value.clone() }),
             }
             s.changed = true
             s.destroyed = false
@@ -78,44 +75,24 @@ pub layer Session.Live: Session {
     fn swap(move state: SessionState) -> SessionState { now.with { mut s => std.mem.replace(mut s, move state) } }
 }
 
-/// What a store keeps for one session. Times are in seconds since 1970.
-@derive(std.Json, Eq, Show)
-pub struct SessionRecord {
-    pub values: Vec<SessionValue>,
-    pub started: u64,
-    pub saved: u64,
-}
-
-/// The store did not answer.
-@derive(Eq, Show)
-pub struct StoreFailed { pub reason: str }
-
-/// Where sessions are kept. Keys are hashes of the ids, so what is in the store cannot be used to
-/// take over a session.
-pub service SessionStore {
-    fn load(key: str, now: u64) -> Option<SessionRecord> fails { StoreFailed }
-    fn save(key: str, move record: SessionRecord, expires: u64, now: u64) fails { StoreFailed }
-    fn drop(key: str) fails { StoreFailed }
-}
-
 /// Sessions in memory, at most `room` of them: beyond that the one unused for longest is dropped.
 /// They are gone when the process ends, and other processes do not see them.
-pub layer SessionStore.Memory(room: u64): SessionStore fails { cache.Error } {
-    let kept: std.sync.Mutex<cache.Cache<str, SessionRecord>> = session_cache(room)?
-    fn load(key: str, now: u64) -> Option<SessionRecord> fails { StoreFailed } {
+pub layer MemorySessions(room: u64): exudate.kit.SessionStore fails { cache.Error } {
+    let kept: std.sync.Mutex<cache.Cache<str, exudate.kit.SessionRecord>> = session_cache(room)?
+    fn load(key: str, now: u64) -> Option<exudate.kit.SessionRecord> fails { exudate.kit.StoreFailed } {
         kept.with { mut c => c.get_at(key, now * 1_000_000_000) }
     }
-    fn save(key: str, move record: SessionRecord, expires: u64, now: u64) fails { StoreFailed } {
+    fn save(key: str, move record: exudate.kit.SessionRecord, expires: u64, now: u64) fails { exudate.kit.StoreFailed } {
         let left = if expires > now { expires - now } else { 0 }
         kept.with { mut c =>
             let _ = if left == 0 { c.remove(key) } else { c.put_with_ttl(key.clone(), move record, left * 1_000_000_000, now * 1_000_000_000) }
         }
     }
-    fn drop(key: str) fails { StoreFailed } { kept.with { mut c => { let _ = c.remove(key) } } }
+    fn drop(key: str) fails { exudate.kit.StoreFailed } { kept.with { mut c => { let _ = c.remove(key) } } }
 }
 
-priv fn session_cache(room: u64) -> std.sync.Mutex<cache.Cache<str, SessionRecord>> fails { cache.Error } {
-    std.sync.Mutex.new<cache.Cache<str, SessionRecord>>(cache.Cache.new<str, SessionRecord>(cache.Config { max_entries: room })?)
+priv fn session_cache(room: u64) -> std.sync.Mutex<cache.Cache<str, exudate.kit.SessionRecord>> fails { cache.Error } {
+    std.sync.Mutex.new<cache.Cache<str, exudate.kit.SessionRecord>>(cache.Cache.new<str, exudate.kit.SessionRecord>(cache.Config { max_entries: room })?)
 }
 
 pub struct SessionsConfig {
@@ -137,8 +114,8 @@ priv fn SessionsConfig.cookie_line(c: SessionsConfig, value: str, age: u64) -> O
 
 priv fn SessionsConfig.expires(c: SessionsConfig, started: u64, now: u64) -> u64 { std.num.min(now + c.idle, started + c.longest) }
 
-/// Keeps [[Session]] in a [[SessionStore]], under 32 random bytes that only the cookie holds.
-pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session, SessionStore, std.sys.Clock, std.sys.Random } {
+/// Keeps [[Session]] in a `exudate.kit.SessionStore`, under 32 random bytes that only the cookie holds.
+pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session, exudate.kit.SessionStore, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -150,7 +127,7 @@ pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session
         let saved: u64 = 0
         let known = false
         if key.len() > 0 {
-            let loaded = SessionStore.load(key, now) catch { _ => return problem(503, "Sessions are not available.") }
+            let loaded = exudate.kit.SessionStore.load(key, now) catch { _ => return problem(503, "Sessions are not available.") }
             if loaded is .Some(record) {
                 if now < cfg.expires(record.started, record.saved) {
                     state = SessionState { values: record.values.clone(), started: record.started }
@@ -175,9 +152,9 @@ priv fn session_key(id: str) -> str { std.enc.hex_32(std.crypto.sha256(id)) }
 
 /// Stores what changed. Returns the cookie to send, if any.
 priv fn keep(cfg: SessionsConfig, move s: SessionState, id: str, key: str, saved: u64, known: bool, now: u64) -> Option<str>
-    needs { SessionStore, std.sys.Random } fails { StoreFailed } {
+    needs { exudate.kit.SessionStore, std.sys.Random } fails { exudate.kit.StoreFailed } {
     if s.destroyed {
-        if known { SessionStore.drop(key)? }
+        if known { exudate.kit.SessionStore.drop(key)? }
         return if id.len() > 0 { cfg.cookie_line("", 0) } else { .None }
     }
     // Without a change, only now and then: a tenth of the idle time is lost at most.
@@ -185,12 +162,12 @@ priv fn keep(cfg: SessionsConfig, move s: SessionState, id: str, key: str, saved
     let new_id = id.clone()
     let new_key = key.clone()
     if !known || s.renew {
-        if known { SessionStore.drop(key)? }
-        new_id = random_text(32) catch { _ => fail StoreFailed { reason: "no random bytes" } }
+        if known { exudate.kit.SessionStore.drop(key)? }
+        new_id = random_text(32) catch { _ => fail exudate.kit.StoreFailed { reason: "no random bytes" } }
         new_key = session_key(new_id)
     }
     let expires = cfg.expires(s.started, now)
-    SessionStore.save(new_key, SessionRecord { values: s.values.clone(), started: s.started, saved: now }, expires, now)?
+    exudate.kit.SessionStore.save(new_key, exudate.kit.SessionRecord { values: s.values.clone(), started: s.started, saved: now }, expires, now)?
     cfg.cookie_line(new_id, expires - now)
 }
 
@@ -226,7 +203,7 @@ pub layer CookieSessions(move cfg: SessionsConfig, move secrets: Vec<str>): http
             if old.len() > 0 { line = cfg.cookie_line("", 0) }
         } else if after.changed || known && now >= saved + cfg.idle / 10 {
             let nonce = random_nonce() catch { _ => return problem(500, "") }
-            let record = SessionRecord { values: after.values.clone(), started: after.started, saved: now }
+            let record = exudate.kit.SessionRecord { values: after.values.clone(), started: after.started, saved: now }
             let value = sealer.seal(std.json.encode(record), nonce)
             if value.len() > 3_800 { return problem(500, "The session does not fit into a cookie.") }
             line = cfg.cookie_line(value, cfg.expires(after.started, now) - now)
@@ -239,10 +216,10 @@ pub layer CookieSessions(move cfg: SessionsConfig, move secrets: Vec<str>): http
     }
 }
 
-priv fn open_record(sealer: exudate.kit.Sealer, cookie: str) -> Option<SessionRecord> {
+priv fn open_record(sealer: exudate.kit.Sealer, cookie: str) -> Option<exudate.kit.SessionRecord> {
     if cookie.len() == 0 { return .None }
     let .Some(plain) = sealer.open(cookie) else { return .None }
-    try { .Some(std.json.decode_bytes<SessionRecord>(plain)?) } catch { _ => .None }
+    try { .Some(std.json.decode_bytes<exudate.kit.SessionRecord>(plain)?) } catch { _ => .None }
 }
 
 priv fn random_nonce() -> [u8; 12] needs { std.sys.Random } fails { std.os.Errno } {

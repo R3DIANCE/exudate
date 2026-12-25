@@ -1,0 +1,143 @@
+/// Mail through a provider's HTTP API. Tests use a mailbox in memory.
+namespace exudate
+
+/// Addresses are `ada@example.com` or `Ada <ada@example.com>`.
+@derive(Eq, Show)
+pub struct Mail {
+    pub from: str,
+    pub to: Vec<str>,
+    pub subject: str,
+    pub text: str = "",
+    pub html: str = "",
+    pub reply_to: str = "",
+}
+
+pub enum MailFailed {
+    /// Not sent: an address or the subject has a line break or cannot be an address, or the mail is empty.
+    BadMail { reason: str },
+    /// The provider refused it. Trying again will not help below 500.
+    Refused { status: u16, reply: str },
+    /// The provider did not answer.
+    NoAnswer { reason: str },
+}
+
+pub service Mailer {
+    /// Returns the id the provider gave the mail.
+    fn send(mail: Mail) -> str fails { MailFailed }
+}
+
+/// The mails [[Mailer.Memory]] took.
+pub service Mailbox {
+    fn all() -> Vec<Mail>
+    fn clear()
+}
+
+/// Keeps the last `room` mails instead of sending them.
+pub layer Mailer.Memory(room: u64): Mailer, Mailbox {
+    let kept: std.sync.Mutex<Vec<Mail>> = std.sync.Mutex.new<Vec<Mail>>([])
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn send(mail: Mail) -> str fails { MailFailed } {
+        mail.check()?
+        kept.with { mut k =>
+            if k.len() >= std.num.max(room, 1u64) { let _ = k.try_remove(0) }
+            k.push(mail.clone())
+        }
+        "${count.fetch_add(1, .Relaxed) + 1}"
+    }
+    fn all() -> Vec<Mail> { kept.with { k => k.clone() } }
+    fn clear() { kept.with { mut k => k.clear() } }
+}
+
+/// Sends through Resend (https://resend.com).
+pub layer Mailer.Resend(move key: str): Mailer needs { http.Client } {
+    fn send(mail: Mail) -> str fails { MailFailed } {
+        mail.check()?
+        let body = std.json.encode(ResendMail {
+            from: mail.from.clone(), to: mail.to.clone(), subject: mail.subject.clone(), text: mail.text.clone(), html: mail.html.clone(), reply_to: mail.reply_to.clone(),
+        })
+        let reply = post_mail("https://api.resend.com/emails", "Authorization", "Bearer $key", body)?
+        (std.json.decode<ResendReply>(reply) ?? ResendReply { id: "" }).id
+    }
+}
+
+/// Sends through Postmark (https://postmarkapp.com).
+pub layer Mailer.Postmark(move token: str): Mailer needs { http.Client } {
+    fn send(mail: Mail) -> str fails { MailFailed } {
+        mail.check()?
+        let body = std.json.encode(PostmarkMail {
+            From: mail.from.clone(), To: std.text.join(mail.to, ","), Subject: mail.subject.clone(), TextBody: mail.text.clone(), HtmlBody: mail.html.clone(), ReplyTo: mail.reply_to.clone(),
+        })
+        let reply = post_mail("https://api.postmarkapp.com/email", "X-Postmark-Server-Token", token, body)?
+        (std.json.decode<PostmarkReply>(reply) ?? PostmarkReply { MessageID: "" }).MessageID
+    }
+}
+
+@derive(std.Json)
+priv struct ResendMail {
+    from: str,
+    to: Vec<str>,
+    subject: str,
+    @std.Json(omit_empty: true)
+    text: str,
+    @std.Json(omit_empty: true)
+    html: str,
+    @std.Json(omit_empty: true)
+    reply_to: str,
+}
+
+@derive(std.Json)
+priv struct ResendReply { id: str }
+
+@derive(std.Json)
+priv struct PostmarkMail {
+    From: str,
+    To: str,
+    Subject: str,
+    @std.Json(omit_empty: true)
+    TextBody: str,
+    @std.Json(omit_empty: true)
+    HtmlBody: str,
+    @std.Json(omit_empty: true)
+    ReplyTo: str,
+}
+
+@derive(std.Json)
+priv struct PostmarkReply { MessageID: str }
+
+priv fn post_mail(url: str, header: str, secret: str, body: str) -> str needs { http.Client } fails { MailFailed } {
+    let plain = http.ClientRequest.post(url).with_json_body(body).with_max_response_bytes(65_536)
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    let req = plain.with_header(header, secret) catch { _ => fail MailFailed.NoAnswer { reason: "the key cannot be a header" } }
+    let answer = http.Client.execute(req) catch { e => fail MailFailed.NoAnswer { reason: "$e" } }
+    let text = std.text.from_utf8_lossy(answer.bytes())
+    if !answer.is_ok() { fail MailFailed.Refused { status: answer.status, reply: move text } }
+    text
+}
+
+/// Refuses what could add header lines or recipients.
+priv fn Mail.check(m: Mail) fails { MailFailed } {
+    if m.to.len() == 0 || m.to.len() > 50 { fail MailFailed.BadMail { reason: "needs 1 to 50 recipients" } }
+    if !is_address(m.from) { fail MailFailed.BadMail { reason: "the sender is not an address" } }
+    for i in 0..m.to.len() { if !is_address(m.to[i]) { fail MailFailed.BadMail { reason: "a recipient is not an address" } } }
+    if m.reply_to.len() > 0 && !is_address(m.reply_to) { fail MailFailed.BadMail { reason: "reply_to is not an address" } }
+    if m.subject.contains("\n") || m.subject.contains("\r") { fail MailFailed.BadMail { reason: "the subject has a line break" } }
+    if m.text.len() == 0 && m.html.len() == 0 { fail MailFailed.BadMail { reason: "the mail is empty" } }
+}
+
+priv fn is_address(a: str) -> bool {
+    let b: [u8] = a
+    let ats: u64 = 0
+    for c in b {
+        if c < 0x20 || c == 0x7f || c == ',' || c == ';' { return false }
+        if c == '@' { ats += 1 }
+    }
+    if ats != 1 { return false }
+    let inner = a.trim()
+    if inner.ends_with(">") {
+        let open = std.text.find(inner, "<") catch { _ => return false }
+        let bare = inner[open + 1..inner.len() - 1].clone()
+        inner = bare
+    }
+    let at = std.text.find(inner, "@") ?? 0
+    at > 0 && at + 1 < inner.len() && !inner.contains(" ") && !inner.contains("<") && !inner.contains(">")
+}

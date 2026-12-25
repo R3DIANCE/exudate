@@ -1,0 +1,138 @@
+namespace exudate.data
+
+fn ready() needs { sql.Db } fails { sql.Error } { let _ = sql.migrate([migration(1)])? }
+
+test "sessions are stored until they expire" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqlSessions } {
+        ready()?
+        let r = exudate.kit.SessionRecord { values: [exudate.kit.SessionValue { key: "user", value: "O'Hara \"x\"" }], started: 5, saved: 6 }
+        assert exudate.kit.SessionStore.load("k", 10)? is .None
+        exudate.kit.SessionStore.save("k", r.clone(), 100, 10)?
+        exudate.kit.SessionStore.save("k", r.clone(), 200, 10)?
+        assert exudate.kit.SessionStore.load("k", 150)? == .Some(r.clone())
+        assert exudate.kit.SessionStore.load("k", 200)? is .None
+        assert clean_up(200)? == 1
+        exudate.kit.SessionStore.save("k", r.clone(), 100, 10)?
+        exudate.kit.SessionStore.drop("k")?
+        assert exudate.kit.SessionStore.load("k", 10)? is .None
+    }
+}
+
+test "an idempotency key is taken once" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqlOnce } {
+        ready()?
+        let saved = exudate.kit.SavedReply { status: 201, content_type: "text/plain", headers: "A: b\r\n", body: "eA==" }
+        assert exudate.kit.OnceStore.begin("k", "p", 100, 10)? is .New
+        assert exudate.kit.OnceStore.begin("k", "p", 100, 10)? is .Running
+        assert exudate.kit.OnceStore.begin("k", "q", 100, 10)? is .Other
+        exudate.kit.OnceStore.abandon("k")?
+        assert exudate.kit.OnceStore.begin("k", "p", 100, 10)? is .New
+        exudate.kit.OnceStore.finish("k", saved.clone())?
+        assert exudate.kit.OnceStore.begin("k", "p", 100, 99)? is .Done(s) && s == saved
+        exudate.kit.OnceStore.abandon("k")?
+        assert exudate.kit.OnceStore.begin("k", "p", 100, 99)? is .Done(_)
+        assert exudate.kit.OnceStore.begin("k", "q", 300, 100)? is .New
+    }
+}
+
+test "jobs are done once, tried again when they fail, and then set aside" {
+    let rules = JobRules { tries: 3, lease: 60, wait: 10 }
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        ready()?
+        assert add_job("a", "mail", "one", 100)?
+        assert !add_job("a", "mail", "one", 100)?
+        assert add_job("b", "mail", "two", 50)?
+        assert add_job("c", "other", "three", 0)?
+        assert claim_job("mail", "w1", 49, rules)? is .None
+        let .Some(b) = claim_job("mail", "w1", 100, rules)? else { assert false }
+        assert b.id == "b" && b.body == "two" && b.tries == 1
+        let .Some(a) = claim_job("mail", "w2", 100, rules)? else { assert false }
+        assert a.id == "a"
+        assert claim_job("mail", "w3", 100, rules)? is .None
+        assert finish_job(b)?
+        assert !finish_job(b)?
+        // Waits get longer: 10, then 20.
+        assert fail_job(a, "no answer", 100, rules)?
+        assert claim_job("mail", "w4", 109, rules)? is .None
+        let .Some(a2) = claim_job("mail", "w5", 110, rules)? else { assert false }
+        assert a2.tries == 2
+        assert !finish_job(a)?
+        // This worker vanishes. When its lease is over, somebody else gets the job.
+        assert claim_job("mail", "w6", 169, rules)? is .None
+        let .Some(a3) = claim_job("mail", "w7", 170, rules)? else { assert false }
+        assert a3.tries == 3
+        assert !finish_job(a2)?
+        assert fail_job(a3, "still no answer", 170, rules)?
+        assert claim_job("mail", "w8", 100_000, rules)? is .None
+        assert failed_jobs("mail")? == [FailedJob { id: "a", body: "one", tries: 3, reason: "still no answer" }]
+        assert retry_job("a", 200)?
+        assert claim_job("mail", "w9", 200, rules)? is .Some(_)
+    }
+}
+
+test "a job whose last worker vanished is set aside" {
+    let rules = JobRules { tries: 1, lease: 60 }
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        ready()?
+        let _ = add_job("a", "mail", "one", 0)?
+        assert claim_job("mail", "w1", 0, rules)? is .Some(_)
+        assert claim_job("mail", "w2", 60, rules)? is .None
+        assert failed_jobs("mail")?[0].reason == "the worker did not come back"
+    }
+}
+
+fn order_with_mail(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO orders(id) VALUES($id)".exec()?
+    let _ = add_job("mail-$id", "mail", id, 0)?
+}
+
+test "a job in a transaction appears only when it commits" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        ready()?
+        sql.exec_script("CREATE TABLE orders(id TEXT PRIMARY KEY)")?
+        sql.tx_write(|mut tx: sql.Tx| { provide { sql.InTx(tx.id()) } { order_with_mail("1")? } })?
+        let twice = try sql.tx_write(|mut tx: sql.Tx| {
+            provide { sql.InTx(tx.id()) } {
+                order_with_mail("2")?
+                order_with_mail("1")?
+            }
+        })
+        assert twice.is_err()
+        assert claim_job("mail", "w1", 0)? is .Some(j) && j.body == "1"
+        assert claim_job("mail", "w2", 0)? is .None
+    }
+}
+
+test "a lock has one owner until it runs out" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        ready()?
+        assert lock("report", "a", 60, 100)?
+        assert !lock("report", "b", 60, 159)?
+        assert lock("report", "a", 60, 150)?
+        assert !lock("report", "b", 60, 160)?
+        assert lock("report", "b", 60, 210)?
+        assert !unlock("report", "a")?
+        assert unlock("report", "b")?
+        assert lock("report", "a", 60, 211)?
+    }
+}
+
+test "a workflow goes on where it stopped" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        ready()?
+        let ran: u64 = 0
+        for _ in 0..3 {
+            let paid = step("order-1", "pay", { =>
+                ran += 1
+                "receipt $ran"
+            })?
+            assert paid == "receipt 1"
+        }
+        assert ran == 1
+        assert !step_wait("order-1", "cool off", 60, 100)?
+        assert !step_wait("order-1", "cool off", 60, 159)?
+        assert step_wait("order-1", "cool off", 60, 160)?
+        forget_run("order-1")?
+        assert !step_wait("order-1", "cool off", 60, 160)?
+    }
+}
