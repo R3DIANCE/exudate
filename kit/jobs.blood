@@ -1,0 +1,176 @@
+/// Work for later: a bounded queue in memory with delays, priorities, retries and a place for jobs
+/// that keep failing.
+namespace exudate.kit
+
+@derive(Copy, Eq, Show)
+pub struct JobRules {
+    /// Jobs the queue holds at most, not counting the failed ones.
+    pub room: u64 = 10_000,
+    /// Attempts before a job counts as failed.
+    pub tries: u32 = 5,
+    /// Wait after the first failure, in the unit of your clock. Doubles each time.
+    pub delay: u64 = 1_000,
+    pub max_delay: u64 = 3_600_000,
+    /// How long a worker may hold a job before another one gets it.
+    pub lease: u64 = 60_000,
+    /// Failed jobs to keep. The oldest makes way.
+    pub keep_failed: u64 = 1_000,
+}
+
+/// The queue holds as many jobs as it may.
+@derive(Copy, Eq, Show)
+pub struct QueueFull {}
+
+/// A job handed to a worker.
+@derive(Eq, Show)
+pub struct Claim<T> {
+    pub id: u64,
+    pub work: T,
+    /// 1 for the first attempt.
+    pub attempt: u32,
+}
+
+@derive(Eq, Show)
+pub struct FailedJob<T> {
+    pub id: u64,
+    pub work: T,
+    pub reason: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct JobCounts { pub waiting: u64, pub running: u64, pub failed: u64 }
+
+/// `until` is the end of the lease, 0 while nobody works on it. `look` is the one entry of `later`
+/// that still counts for this job; entries left from earlier attempts have another time.
+priv struct Held<T> { work: T, attempt: u32, urgent: u8, until: u64, look: u64 }
+
+/// Jobs carrying a value of type `T`, usually an enum of the things to do.
+///
+/// Time comes in as a number, so the queue needs no clock and tests need no waiting.
+pub struct JobQueue<T> {
+    priv rules: JobRules,
+    priv held: Map<u64, Held<T>>,
+    /// Not due yet, or being worked on: when to look again.
+    priv later: std.BinaryHeap<std.Reverse<(u64, u64)>> = std.BinaryHeap.new<std.Reverse<(u64, u64)>>(),
+    priv ready: std.BinaryHeap<(u8, std.Reverse<u64>)> = std.BinaryHeap.new<(u8, std.Reverse<u64>)>(),
+    priv failed: Vec<FailedJob<T>>,
+    priv next: u64 = 1,
+    priv running: u64 = 0,
+}
+
+pub fn JobQueue.new<T>(rules: JobRules = JobRules {}) -> JobQueue<T> {
+    JobQueue { rules, held: Map.new<u64, Held<T>>(), failed: [] }
+}
+
+/// Queues `work`, due at `at`. Among due jobs a larger `urgent` goes first, then the older one.
+pub fn JobQueue.add<T>(mut q: JobQueue<T>, move work: T, at: u64 = 0, urgent: u8 = 0) -> u64 fails { QueueFull } {
+    if q.held.len() >= q.rules.room { fail QueueFull {} }
+    let id = q.next
+    q.next += 1
+    q.held.insert(id, Held { work: move work, attempt: 0, urgent, until: 0, look: at })
+    q.later.push(std.Reverse.new((at, id)))
+    id
+}
+
+/// The next job that is due, for a worker to do. Tell the queue with [[JobQueue.done]] or
+/// [[JobQueue.fail]] how it went.
+pub fn JobQueue.claim<T: Clone>(mut q: JobQueue<T>, now: u64) -> Option<Claim<T>> {
+    while q.later.peek_cloned() is .Some(top) {
+        let (at, id) = top.into_inner()
+        if at > now { break }
+        let _ = q.later.pop()
+        let .Some(i) = q.held.index_of_opt(id) else { continue }
+        let all = q.held.values_view_mut()
+        if all[i].look != at { continue }
+        all[i].look = std.u64.MAX
+        if all[i].until > 0 {
+            // A worker took it and never came back.
+            all[i].until = 0
+            q.running -= 1
+            if all[i].attempt >= q.rules.tries {
+                q.set_aside(id, "the worker did not come back")
+                continue
+            }
+        }
+        let urgent = all[i].urgent
+        q.ready.push((urgent, std.Reverse.new(id)))
+    }
+    while q.ready.pop() is .Some(top) {
+        let id = top.1.into_inner()
+        let .Some(i) = q.held.index_of_opt(id) else { continue }
+        let until = now + std.num.max(q.rules.lease, 1u64)
+        {
+            let all = q.held.values_view_mut()
+            all[i].until = until
+            all[i].look = until
+            all[i].attempt += 1
+        }
+        let .Some(h) = q.held.get_cloned(id) else { continue }
+        let Held { work, attempt, .. } = move h
+        let c = Claim { id, work, attempt }
+        q.running += 1
+        q.later.push(std.Reverse.new((until, id)))
+        return .Some(c)
+    }
+    .None
+}
+
+/// Whether `c` still holds its job: the lease ran out if another worker has it now.
+priv fn JobQueue.holds<T, U>(q: JobQueue<T>, c: Claim<U>) -> Option<u64> {
+    let .Some(i) = q.held.index_of_opt(c.id) else { return .None }
+    let all = q.held.values_view()
+    if all[i].until > 0 && all[i].attempt == c.attempt { .Some(i) } else { .None }
+}
+
+/// The job is finished. `false` when it had gone to another worker meanwhile.
+pub fn JobQueue.done<T>(mut q: JobQueue<T>, c: Claim<T>) -> bool {
+    if q.holds(c) is .None { return false }
+    let _ = q.held.remove(c.id)
+    q.running -= 1
+    true
+}
+
+/// The job failed: it runs again later, or joins the failed ones after its last attempt. `false`
+/// when it had gone to another worker meanwhile.
+pub fn JobQueue.fail<T>(mut q: JobQueue<T>, c: Claim<T>, now: u64, reason: str) -> bool {
+    let .Some(i) = q.holds(c) else { return false }
+    q.running -= 1
+    if c.attempt >= q.rules.tries {
+        q.set_aside(c.id, reason)
+        return true
+    }
+    let wait = std.num.min(q.rules.delay, q.rules.max_delay)
+    for _ in 1..c.attempt { wait = std.num.min(wait * 2, q.rules.max_delay) }
+    let all = q.held.values_view_mut()
+    all[i].until = 0
+    all[i].look = now + wait
+    q.later.push(std.Reverse.new((now + wait, c.id)))
+    true
+}
+
+priv fn JobQueue.set_aside<T>(mut q: JobQueue<T>, id: u64, reason: str) {
+    let .Some(h) = q.held.remove(id) else { return }
+    if q.failed.len() >= std.num.max(q.rules.keep_failed, 1u64) { q.failed.drop_front(1) }
+    let Held { work, .. } = move h
+    q.failed.push(FailedJob { id, work, reason: reason.clone() })
+}
+
+/// Takes a job out before it runs. `false` when it is running, finished or unknown.
+pub fn JobQueue.cancel<T>(mut q: JobQueue<T>, id: u64) -> bool {
+    let .Some(i) = q.held.index_of_opt(id) else { return false }
+    if q.held.values_view()[i].until > 0 { return false }
+    q.held.remove(id) is .Some(_)
+}
+
+/// When to look again if nothing is due.
+pub fn JobQueue.next_due<T>(q: JobQueue<T>) -> Option<u64> {
+    if q.ready.len() > 0 { return .Some(0) }
+    match q.later.peek_cloned() { .Some(top) => .Some(top.into_inner().0), .None => .None }
+}
+
+pub fn JobQueue.counts<T>(q: JobQueue<T>) -> JobCounts {
+    JobCounts { waiting: q.held.len() - q.running, running: q.running, failed: q.failed.len() }
+}
+
+/// Takes the failed jobs, for example to log them or add them again.
+pub fn JobQueue.take_failed<T: std.Storable>(mut q: JobQueue<T>) -> Vec<FailedJob<T>> { std.mem.replace(mut q.failed, []) }

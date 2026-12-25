@@ -1,0 +1,277 @@
+/// Limits, caches, breakers and checks that sit in front of a handler.
+namespace bench
+
+/// One count per client and window.
+priv struct Window { counts: Map<str, (u64, u64)>, limit: u64, span: u64 }
+
+priv fn Window.allow(mut w: Window, key: str, now: u64) -> bool {
+    let start = now - now % w.span
+    match w.counts.index_of_opt(key) {
+        .Some(i) => {
+            let v = w.counts.values_view_mut()
+            if v[i].0 != start { v[i] = (start, 0u64) }
+            v[i].1 += 1
+            v[i].1 <= w.limit
+        }
+        .None => {
+            w.counts.insert(key.clone(), (start, 1u64))
+            true
+        }
+    }
+}
+
+/// Counts of this window and the last, the last one weighted by how much of it still matters.
+priv struct Sliding { counts: Map<str, (u64, u64, u64)>, limit: u64, span: u64 }
+
+priv fn Sliding.allow(mut w: Sliding, key: str, now: u64) -> bool {
+    let start = now - now % w.span
+    match w.counts.index_of_opt(key) {
+        .Some(i) => {
+            let v = w.counts.values_view_mut()
+            if v[i].0 != start {
+                let before = if v[i].0 + w.span == start { v[i].2 } else { 0u64 }
+                v[i] = (start, before, 0u64)
+            }
+            let old = v[i].1 * (w.span - (now - start)) / w.span
+            if old + v[i].2 >= w.limit { return false }
+            v[i].2 += 1
+            true
+        }
+        .None => {
+            w.counts.insert(key.clone(), (start, 0u64, 1u64))
+            true
+        }
+    }
+}
+
+priv fn limits(mut r: Report) {
+    let g = "rate limit, 10000 clients"
+    let ids: Vec<str> = []
+    for i in 0..10000u64 { ids.push("10.${i / 65536}.${i / 256 % 256}.${i % 256}") }
+    let window = Window { counts: Map.new<str, (u64, u64)>(), limit: 100, span: 60_000_000_000 }
+    let sliding = Sliding { counts: Map.new<str, (u64, u64, u64)>(), limit: 100, span: 60_000_000_000 }
+    let cfg = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(100), burst: 100 }
+    let gcra = ratelimit.KeyedLimiter.new<str>(cfg) catch { _ => return }
+    for i in 0..10000u64 {
+        let _ = window.allow(ids[i], 60_000_000_000)
+        let _ = sliding.allow(ids[i], 60_000_000_000)
+        let _ = gcra.allow(ids[i], 60_000_000_000) ?? false
+    }
+    let now: u64 = 60_000_000_000
+    let i: u64 = 0
+    // The clock moves 1 ms per request, so 10000 clients stay below the limit.
+    r.time(g, "fixed window", { =>
+        i = (i + 7919) % 10000
+        now += 1_000_000
+        if window.allow(ids[i], now) { 1 } else { 0 }
+    })
+    r.time(g, "sliding window", { =>
+        i = (i + 7919) % 10000
+        now += 1_000_000
+        if sliding.allow(ids[i], now) { 1 } else { 0 }
+    })
+    r.time(g, "GCRA, ratelimit package", { =>
+        i = (i + 7919) % 10000
+        now += 1_000_000
+        if gcra.allow(ids[i], now) ?? false { 1 } else { 0 }
+    })
+    // How much each lets through within 1 s around the edge of a window, limit 100 a minute.
+    let w2 = Window { counts: Map.new<str, (u64, u64)>(), limit: 100, span: 60_000_000_000 }
+    let s2 = Sliding { counts: Map.new<str, (u64, u64, u64)>(), limit: 100, span: 60_000_000_000 }
+    let g2 = ratelimit.KeyedLimiter.new<str>(cfg) catch { _ => return }
+    let passed = (0u64, 0u64, 0u64)
+    for k in 0..1000u64 {
+        let t = 119_500_000_000 + k * 1_000_000
+        if w2.allow("a", t) { passed.0 += 1 }
+        if s2.allow("a", t) { passed.1 += 1 }
+        if g2.allow("a", t) ?? false { passed.2 += 1 }
+    }
+    let h = "let through in the second around a window edge, limit 100"
+    r.note(h, "fixed window", passed.0)
+    r.note(h, "sliding window", passed.1)
+    r.note(h, "GCRA, ratelimit package", passed.2)
+}
+
+// Caches.
+
+/// Evicts the entry written longest ago.
+priv struct Oldest { map: Map<u64, u64>, ring: Vec<u64>, at: u64, cap: u64 }
+
+priv fn Oldest.get(mut c: Oldest, key: u64) -> bool {
+    if c.map.contains(key) { return true }
+    if c.ring.len() < c.cap {
+        c.ring.push(key)
+    } else {
+        let _ = c.map.remove(c.ring[c.at])
+        c.ring[c.at] = key
+        c.at = (c.at + 1) % c.cap
+    }
+    c.map.insert(key, key)
+    false
+}
+
+/// Keys with a Zipf-like skew: a few are asked for all the time, most hardly ever.
+priv fn skewed(n: u64, span: u64) -> Vec<u64> {
+    let total: f64 = 0.0
+    let sums: Vec<f64> = []
+    for i in 0..span {
+        total += 1.0 / std.f64.pow((i + 1).to_f64(), 0.9)
+        sums.push(total)
+    }
+    let out: Vec<u64> = []
+    let rng = std.rand.seeded(8817264546)
+    for _ in 0..n {
+        let want = rng.unit() * total
+        let lo: u64 = 0
+        let hi: u64 = span - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sums[mid] < want { lo = mid + 1 } else { hi = mid }
+        }
+        out.push(std.hash.mix64(lo))
+    }
+    out
+}
+
+priv fn caches(mut r: Report) {
+    let g = "cache, 1000 entries, skewed keys"
+    let keys = skewed(200000, 20000)
+    let oldest = Oldest { map: Map.new<u64, u64>(), ring: [], at: 0, cap: 1000 }
+    let lru = cache.Cache.new<u64, u64>(cache.Config { max_entries: 1000 }) catch { _ => return }
+    let tiny = cache.Cache.new<u64, u64>(cache.Config { max_entries: 1000, policy: .TinyLfu }) catch { _ => return }
+    let hits = (0u64, 0u64, 0u64)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if oldest.get(k) { hits.0 += 1 }
+        if lru.get(k) is .Some(_) { hits.1 += 1 } else { let _ = lru.put(k, k) }
+        if tiny.get(k) is .Some(_) { hits.2 += 1 } else { let _ = tiny.put(k, k) }
+    }
+    let h = "cache hits per 1000 requests"
+    r.note(h, "oldest write goes", hits.0 / 200)
+    r.note(h, "LRU, cache package", hits.1 / 200)
+    r.note(h, "TinyLFU, cache package", hits.2 / 200)
+    let i: u64 = 0
+    r.time(g, "oldest write goes", { =>
+        i = (i + 1) % keys.len()
+        if oldest.get(keys[i]) { 0 } else { 0u64.black_box() }
+    })
+    r.time(g, "LRU, cache package", { =>
+        i = (i + 1) % keys.len()
+        let k = keys[i]
+        if lru.get(k) is .None { let _ = lru.put(k, k) }
+        0
+    })
+    r.time(g, "TinyLFU, cache package", { =>
+        i = (i + 1) % keys.len()
+        let k = keys[i]
+        if tiny.get(k) is .None { let _ = tiny.put(k, k) }
+        0
+    })
+}
+
+// Circuit breakers: record one result and ask whether the circuit is open.
+
+priv struct FixedCount { start: u64, fails: u64 }
+priv struct LastN { ring: [bool; 20], at: u64, seen: u64, fails: u64 }
+priv struct Buckets { fails: [u32; 10], calls: [u32; 10], slot: u64 }
+
+priv fn breakers(mut r: Report) {
+    let g = "circuit breaker, record and ask"
+    let now: u64 = 0
+    let k: u64 = 0
+    let a = FixedCount { start: 0, fails: 0 }
+    r.time(g, "failures since the window began", { =>
+        now += 1_000_000
+        k += 1
+        if now - a.start >= 10_000_000_000 { a = FixedCount { start: now, fails: 0 } }
+        if k % 10 == 0 { a.fails += 1 }
+        a.fails.black_box() / 1_000_000
+    })
+    let b = LastN { ring: [false; 20], at: 0, seen: 0, fails: 0 }
+    r.time(g, "failure rate of the last 20 calls", { =>
+        k += 1
+        let bad = k % 10 == 0
+        if b.ring[b.at] { b.fails -= 1 }
+        b.ring[b.at] = bad
+        if bad { b.fails += 1 }
+        b.at = (b.at + 1) % 20
+        b.seen += 1
+        if b.seen >= 10 && b.fails * 2 >= 20 { 1 } else { 0 }
+    })
+    let c = Buckets { fails: [0u32; 10], calls: [0u32; 10], slot: 0 }
+    r.time(g, "failure rate over ten time slots", { =>
+        now += 1_000_000
+        k += 1
+        let slot = now / 1_000_000_000
+        while c.slot < slot {
+            c.slot += 1
+            c.fails[c.slot % 10] = 0
+            c.calls[c.slot % 10] = 0
+        }
+        c.calls[slot % 10] += 1
+        if k % 10 == 0 { c.fails[slot % 10] += 1 }
+        let f: u32 = 0
+        let n: u32 = 0
+        for i in 0..10u64 {
+            f += c.fails[i]
+            n += c.calls[i]
+        }
+        if n >= 10 && f * 2 >= n { 1 } else { 0 }
+    })
+}
+
+// API keys: is this one of the keys we gave out?
+
+priv fn api_keys(mut r: Report) {
+    let sizes: Vec<u64> = [1, 20, 1000]
+    for s in 0..sizes.len() {
+        let n = sizes[s]
+        let g = "API key among $n"
+        let hashes: Vec<[u8; 32]> = []
+        let index: Map<str, u64> = Map.new<str, u64>()
+        for i in 0..n {
+            let h = std.crypto.sha256("key-${i}-3f9a1c77d2e4b586")
+            hashes.push(h)
+            index.insert(std.enc.hex_32(h), i)
+        }
+        let key = "key-${n - 1}-3f9a1c77d2e4b586"
+        r.time(g, "compare with every hash, constant time", { =>
+            let h = std.crypto.sha256(key)
+            let found: u64 = 0
+            for i in 0..hashes.len() { if std.crypto.ct_eq(hashes[i], h) { found = i + 1 } }
+            found
+        })
+        r.time(g, "look the hash up", { =>
+            let h = std.crypto.sha256(key)
+            (index.get_cloned_str(std.enc.hex_32(h)) ?? 0) + 1
+        })
+    }
+}
+
+// CORS origins.
+
+priv fn origins(mut r: Report) {
+    let sizes: Vec<u64> = [1, 5, 50]
+    for s in 0..sizes.len() {
+        let n = sizes[s]
+        let g = "CORS origin among $n"
+        let list: Vec<str> = []
+        let set: Map<str, u64> = Map.new<str, u64>()
+        for i in 0..n {
+            list.push("https://app${1000 + i}.example.com")
+            set.insert(list[i].clone(), i)
+        }
+        let want = list[n - 1].clone()
+        r.time(g, "walk the list", { =>
+            let found: u64 = 0
+            for i in 0..list.len() {
+                if list[i] == want {
+                    found = i + 1
+                    break
+                }
+            }
+            found
+        })
+        r.time(g, "hash set", { => (set.get_cloned_str(want) ?? 0) + 1 })
+    }
+}

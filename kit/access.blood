@@ -1,0 +1,36 @@
+/// Who may do what: roles that grant permissions and may include other roles.
+namespace exudate.kit
+
+/// Permissions are dotted names such as `posts.edit`. A role may be granted `posts.*`, or `*`.
+pub struct Access {
+    priv grants: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+    priv includes: Map<str, Vec<str>> = Map.new<str, Vec<str>>(),
+}
+
+pub fn Access.grant(mut a: Access, role: str, permission: str) { a.grants.push_entry(role.clone(), permission.clone()) }
+
+/// Lets `role` do everything `other` may do.
+pub fn Access.include(mut a: Access, role: str, other: str) { a.includes.push_entry(role.clone(), other.clone()) }
+
+/// Whether any of `roles` grants `permission`. Unknown roles grant nothing.
+pub fn Access.allows(a: Access, roles: [str], permission: str) -> bool {
+    let todo: Vec<str> = []
+    for r in roles { todo.push(r.clone()) }
+    let at: u64 = 0
+    while at < todo.len() {
+        if a.grants.get_view_str(todo[at]) is .Some(list) {
+            for i in 0..list.len() { if covers(list[i], permission) { return true } }
+        }
+        if a.includes.get_cloned_str(todo[at]) is .Some(more) {
+            for r in more { if !todo.contains(r) { todo.push(r.clone()) } }
+        }
+        at += 1
+    }
+    false
+}
+
+/// Whether the granted name `held` covers `wanted`. Also useful for API key scopes.
+pub fn covers(held: str, wanted: str) -> bool {
+    if held == "*" || held == wanted { return true }
+    held.ends_with(".*") && wanted.len() > held.len() - 1 && wanted.starts_with(held[..held.len() - 1].clone())
+}

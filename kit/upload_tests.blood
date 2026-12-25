@@ -1,0 +1,90 @@
+namespace exudate.kit
+
+priv const TYPE: str = "multipart/form-data; boundary=\"XX y\""
+
+priv fn body() -> str {
+    "preamble\r\n--XX y\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHi --XX there\r\n--XX y  \r\ncontent-disposition: form-data; name=\"pic\"; filename=\"C:\\\\a\\\\..\\\\cat \\\"1\\\".PNG\"\r\nContent-Type: image/png\r\n\r\n\u{0}raw\r\nbytes\r\n--XX y\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--XX y--\r\n"
+}
+
+test "parts of an upload" {
+    let b = body()
+    let parts = parse_upload(TYPE, b)?
+    assert parts.len() == 3
+    assert parts[0].name == "title" && parts[0].text(b)? == "Hi --XX there" && parts[0].filename is .None
+    assert parts[1].name == "pic" && parts[1].filename == .Some("cat \"1\".PNG") && parts[1].content_type == "image/png"
+    assert parts[1].text(b)? == "\u{0}raw\r\nbytes"
+    assert parts[2].len() == 0
+}
+
+test "an upload cut off anywhere is refused" {
+    let b = body()
+    let whole = b.len() - 2
+    for n in 0..whole {
+        let refused = false
+        let raw: [u8] = b
+        try { let _ = parse_upload(TYPE, raw[..n])? } catch { _ => { refused = true } }
+        assert refused
+    }
+}
+
+test "damaged uploads never trap" {
+    let rng = std.rand.seeded(7)
+    let b = body()
+    let raw: [u8] = b
+    for _ in 0..3000 {
+        let v: Vec<u8> = []
+        v.push_bytes(raw)
+        for _ in 0..rng.below(6) + 1 { v[rng.below(v.len())] = rng.below(256).to_u8() }
+        try {
+            for p in parse_upload(TYPE, v)? { assert p.to <= v.len() && p.from <= p.to }
+        } catch { _ => () }
+    }
+}
+
+test "limits and types" {
+    let b = body()
+    let got = ""
+    try { let _ = parse_upload(TYPE, b, UploadLimits { max_parts: 2 })? } catch { BadUpload.TooManyParts => { got = "many" }, _ => () }
+    assert got == "many"
+    try { let _ = parse_upload(TYPE, b, UploadLimits { max_part: 11 })? } catch { BadUpload.PartTooLarge { .. } => { got = "large" }, _ => () }
+    assert got == "large"
+    for t in ["", "text/plain; boundary=x", "multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary=\"x", "multipart/form-data; boundary=${"x".repeat(71)}"] {
+        let refused = false
+        try { let _ = parse_upload(t, b)? } catch { BadUpload.NotMultipart => { refused = true }, _ => () }
+        assert refused
+    }
+}
+
+test "file rules" {
+    let png = "\u{0}PNG"
+    let b = "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.pdf\"\r\n\r\n%PDF-1.7\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.png\"\r\n\r\n$png\r\n--B--"
+    let parts = parse_upload("multipart/form-data; boundary=B", b)?
+    assert check_files(parts, b, FileRule { field: "f", max_files: 2 }).len() == 0
+    assert check_files(parts, b, FileRule { field: "f" }).len() == 1
+    assert check_files(parts, b, FileRule { field: "f", max_files: 2, kinds: ["application/pdf"] }).len() == 1
+    assert check_files(parts, b, FileRule { field: "f", max_files: 2, endings: ["pdf"], max_bytes: 4 }).len() == 2
+    assert check_files(parts, b, FileRule { field: "g" }).len() == 1
+    assert check_files(parts, b, FileRule { field: "g", required: false }).len() == 0
+    assert file_kind([0xffu8, 0xd8, 0xff, 0]) == "image/jpeg" && file_kind("") == "application/octet-stream" && file_kind("GIF89a") == "image/gif"
+}
+
+test "OAuth login" {
+    let p = OAuthProvider { authorize_url: "https://id.example.com/auth", client_id: "me", redirect_url: "https://app.example.com/back", scopes: ["openid", "email"] }
+    let l = OAuthLogin.new([1u8; 32], [2u8; 32])
+    let url = l.url(p)
+    assert url.starts_with("https://id.example.com/auth?response_type=code&client_id=me&redirect_uri=https%3A%2F%2Fapp.example.com%2Fback&scope=openid%20email&state=")
+    assert url.ends_with("&code_challenge_method=S256") && !url.contains(l.verifier)
+    assert OAuthLogin.recall(l.remember()) == .Some(l.clone())
+    assert OAuthLogin.recall("a.b") is .None
+    // The example of RFC 7636.
+    let rfc = OAuthLogin { state: "s", verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" }
+    assert rfc.url(p).contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    let form = l.finish(p, "code=a%2Fb&state=${l.state}")?
+    assert form.contains("code=a%2Fb") && form.contains("code_verifier=${l.verifier}") && form.starts_with("grant_type=authorization_code")
+    let cases: Vec<(str, OAuthProblem)> = [("code=a&state=x", .WrongState), ("", .WrongState), ("state=${l.state}", .NoCode), ("error=access_denied&state=${l.state}", .Refused)]
+    for c in cases {
+        let got: Option<OAuthProblem> = .None
+        try { let _ = l.finish(p, c.0)? } catch { e => { got = .Some(e) } }
+        assert got == .Some(c.1)
+    }
+}

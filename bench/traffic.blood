@@ -1,0 +1,83 @@
+/// Topics for WebSocket and SSE, and next runs of a schedule.
+namespace bench
+
+priv struct Peer { topics: Vec<str>, sent: u64 }
+
+priv fn topics(mut r: Report) {
+    let sizes: Vec<u64> = [100, 5000]
+    for s in 0..sizes.len() {
+        let n = sizes[s]
+        let g = "publish to 10 of $n sockets"
+        let peers: Vec<Peer> = []
+        let index: Map<str, Vec<u32>> = Map.new<str, Vec<u32>>()
+        for i in 0..n {
+            let name = "room${i / 10}"
+            peers.push(Peer { topics: ["lobby", name.clone()], sent: 0 })
+            file_under(mut index, name, i.to_u32())
+        }
+        let text = "{\"user\":\"ada\",\"text\":\"hello there\"}"
+        let want = "room3"
+        r.time(g, "ask every socket", { =>
+            let frame = http.ws_encode_frame(true, 1, text, .None)
+            let sent: u64 = 0
+            for i in 0..peers.len() {
+                let on = false
+                for t in 0..peers[i].topics.len() { if peers[i].topics[t] == want { on = true } }
+                if on {
+                    peers[i].sent += frame.len()
+                    sent += 1
+                }
+            }
+            sent
+        })
+        r.time(g, "index by topic, one frame", { =>
+            let frame = http.ws_encode_frame(true, 1, text, .None)
+            let sent: u64 = 0
+            if index.index_of_opt(want) is .Some(at) {
+                let list = index.values_view()
+                for i in 0..list[at].len() {
+                    peers[list[at][i].to_u64()].sent += frame.len()
+                    sent += 1
+                }
+            }
+            sent
+        })
+        r.time(g, "index by topic, a frame each", { =>
+            let sent: u64 = 0
+            if index.index_of_opt(want) is .Some(at) {
+                let list = index.values_view()
+                for i in 0..list[at].len() {
+                    let frame = http.ws_encode_frame(true, 1, text, .None)
+                    peers[list[at][i].to_u64()].sent += frame.len()
+                    sent += 1
+                }
+            }
+            sent
+        })
+    }
+}
+
+priv fn file_under(mut m: Map<str, Vec<u32>>, key: str, v: u32) {
+    match m.index_of_opt(key) {
+        .Some(at) => {
+            let all = m.values_view_mut()
+            all[at].push(v)
+        }
+        .None => { m.insert(key.clone(), [v]) }
+    }
+}
+
+priv fn schedules(mut r: Report) {
+    let exprs: Vec<(str, str)> = [("next run, every 15 minutes", "*/15 * * * *"), ("next run, first of January", "0 0 1 1 *")]
+    let from: i64 = 1_750_000_000_000_000_000
+    for i in 0..exprs.len() {
+        let g = exprs[i].0.clone()
+        let s = schedule.CronSchedule.parse(exprs[i].1) catch { _ => return }
+        r.time(g, "jump by field, schedule package", { => ((s.next_after_utc(from) ?? 0) / 1_000_000_000).to_u64() })
+        r.time(g, "try minute after minute", { =>
+            let t = (from / 60_000_000_000 + 1) * 60_000_000_000
+            while !s.matches_at_offset(t, 0) { t += 60_000_000_000 }
+            (t / 1_000_000_000).to_u64()
+        })
+    }
+}

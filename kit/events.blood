@@ -1,0 +1,96 @@
+/// Telling other parts of a program, and connected clients, that something happened.
+namespace exudate.kit
+
+/// A place in a [[Feed]]. Every reader has its own.
+@derive(Copy, Eq, Show)
+pub struct Place { priv at: u64 = 0 }
+
+@derive(Eq, Show)
+pub enum Next<E> {
+    Event(E),
+    /// This many events were gone before the reader came for them.
+    Missed(u64),
+    None,
+}
+
+/// The last `room` events, read by any number of readers at their own pace.
+///
+/// A slow reader never makes it grow: it learns how much it missed instead.
+pub struct Feed<E> { priv ring: Vec<E> = [], priv room: u64, priv count: u64 = 0 }
+
+pub fn Feed.new<E>(room: u64) -> Feed<E> { Feed { room: std.num.max(room, 1u64) } }
+
+pub fn Feed.publish<E>(mut f: Feed<E>, move event: E) {
+    if f.ring.len() < f.room { f.ring.push(move event) } else { f.ring[f.count % f.room] = move event }
+    f.count += 1
+}
+
+/// A reader that sees what is published from now on.
+pub fn Feed.from_now<E>(f: Feed<E>) -> Place { Place { at: f.count } }
+
+/// A reader that starts with the oldest event still here.
+pub fn Feed.from_oldest<E>(f: Feed<E>) -> Place { Place { at: f.count - f.ring.len() } }
+
+pub fn Feed.next<E: Clone>(f: Feed<E>, mut p: Place) -> Next<E> {
+    let oldest = f.count - f.ring.len()
+    if p.at < oldest {
+        let gone = oldest - p.at
+        p.at = oldest
+        return .Missed(gone)
+    }
+    if p.at >= f.count { return .None }
+    let e = f.ring[p.at % f.room].clone()
+    p.at += 1
+    .Event(e)
+}
+
+/// Who listens to what: connections by topic. Finding the listeners of a topic does not look at
+/// anyone else, so it costs the same with ten connections and with ten thousand.
+pub struct Topics {
+    priv by_topic: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>(),
+    priv by_member: Map<u64, Vec<str>> = Map.new<u64, Vec<str>>(),
+    priv nobody: Vec<u64> = [],
+}
+
+/// Adds `member`, such as the number of a connection. `false` when it was in already.
+pub fn Topics.join(mut t: Topics, topic: str, member: u64) -> bool {
+    if holds(t.members(topic), member) { return false }
+    t.by_topic.push_entry(topic.clone(), member)
+    t.by_member.push_entry(member, topic.clone())
+    true
+}
+
+pub fn Topics.leave(mut t: Topics, topic: str, member: u64) -> bool {
+    if !holds(t.members(topic), member) { return false }
+    t.drop_member(topic, member)
+    let _ = t.by_member.modify(member, |mut list| { list.retain(|x| x != topic) })
+    if t.by_member.get_view(member) is .Some(rest) { if rest.len() > 0 { return true } }
+    let _ = t.by_member.remove(member)
+    true
+}
+
+/// Takes `member` out of everything, when its connection closes. Returns how many topics it left.
+pub fn Topics.leave_all(mut t: Topics, member: u64) -> u64 {
+    let .Some(list) = t.by_member.remove(member) else { return 0 }
+    for topic in list { t.drop_member(topic, member) }
+    list.len()
+}
+
+priv fn Topics.drop_member(mut t: Topics, topic: str, member: u64) {
+    let _ = t.by_topic.modify(topic.clone(), |mut list| { list.retain(|x| x != member) })
+    if t.members(topic).len == 0 { let _ = t.by_topic.remove(topic.clone()) }
+}
+
+/// The members of `topic`, in the order they joined.
+pub fn Topics.members(t: Topics, topic: str) -> [u64] from { t } {
+    let i = t.by_topic.index_of_str_opt(topic) ?? std.u64.MAX
+    if i == std.u64.MAX { return t.nobody.view_of() }
+    t.by_topic.values_view()[i].view_of()
+}
+
+priv fn holds(list: [u64], member: u64) -> bool {
+    for x in list { if x == member { return true } }
+    false
+}
+
+pub fn Topics.count(t: Topics) -> u64 { t.by_topic.len() }

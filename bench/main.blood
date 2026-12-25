@@ -1,0 +1,34 @@
+namespace bench
+
+/// `bench.main [ROUNDS] [GROUP]`
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let rounds = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 7 } else { 7 }
+        let only = if args.len() > 1 { args[1].clone() } else { "" }
+        let r = Report {}
+        for _ in 0..rounds {
+            if only == "" || only == "routing" { routing(mut r) }
+            if only == "" || only == "pipeline" { pipeline(mut r) }
+            if only == "" || only == "context" { context(mut r) }
+            if only == "" || only == "bodies" { bodies(mut r) }
+            if only == "" || only == "query" { query(mut r) }
+            if only == "" || only == "cookies" { cookies(mut r) }
+            if only == "" || only == "signing" { signing(mut r) }
+            if only == "" || only == "sessions" { sessions(mut r) }
+            if only == "" || only == "limits" { limits(mut r) }
+            if only == "" || only == "caches" { caches(mut r) }
+            if only == "" || only == "breakers" { breakers(mut r) }
+            if only == "" || only == "api_keys" { api_keys(mut r) }
+            if only == "" || only == "origins" { origins(mut r) }
+            if only == "" || only == "tags" { tags(mut r) }
+            if only == "" || only == "squeeze" { squeeze(mut r) }
+            if only == "" || only == "ids" { ids(mut r) }
+            if only == "" || only == "headers" { headers(mut r) }
+            if only == "" || only == "escaping" { escaping(mut r) }
+            if only == "" || only == "topics" { topics(mut r) }
+            if only == "" || only == "schedules" { schedules(mut r) }
+        }
+        std.sys.Stdio.write_out(r.table())?
+    }
+}

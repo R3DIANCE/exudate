@@ -1,0 +1,125 @@
+/// Values a client may keep but not change ([[Signer]]), or not even read ([[Sealer]]).
+///
+/// Built on HMAC-SHA256, HKDF and AES-256-GCM of `std.crypto`, which has not been audited.
+namespace exudate.kit
+
+/// A secret is too short to protect anything.
+@derive(Eq, Show, Copy)
+pub struct WeakSecret { pub at_least: u64 = 32 }
+
+/// The key for one purpose. A cookie signed for one use then never passes for another.
+priv fn key_for(secret: str, kind: str, purpose: str) -> [u8; 32] fails { WeakSecret } {
+    if secret.len() < 32 { fail WeakSecret {} }
+    let root = std.crypto.hkdf_sha256_extract("exudate.kit v1", secret)
+    let key: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha256_expand_into(root, "$kind:$purpose", mut key) catch { _ => fail WeakSecret {} }
+    key
+}
+
+/// Signs text, and checks what comes back.
+///
+/// The first secret signs. All of them check, so a new secret goes in front and the old one leaves
+/// once nothing signed with it is in use.
+pub struct Signer { priv ready: Vec<std.crypto.HmacSha256> }
+
+/// `purpose` names what is signed, such as `"session"`. Each secret needs at least 32 bytes.
+pub fn Signer.new(purpose: str, secrets: [str]) -> Signer fails { WeakSecret } {
+    let ready: Vec<std.crypto.HmacSha256> = []
+    for s in secrets { ready.push(std.crypto.HmacSha256.new(key_for(s, "sign", purpose)?)) }
+    if ready.len() == 0 { fail WeakSecret {} }
+    Signer { ready }
+}
+
+/// The tag of `payload`, 43 characters that are safe in cookies and URLs.
+pub fn Signer.tag(s: Signer, payload: [u8]) -> str {
+    let m = s.ready[0].fork()
+    m.update(payload)
+    std.enc.base64_str(m.finish(), .UrlNoPad)
+}
+
+/// Whether `tag` belongs to `payload`, in time that does not depend on where they differ.
+pub fn Signer.check(s: Signer, payload: [u8], tag: [u8]) -> bool {
+    if tag.len != 43 { return false }
+    let given: [u8; 33] = [0u8; 33]
+    if (std.enc.base64_decode_into(tag, .UrlNoPad, mut given) ?? 0) != 32 { return false }
+    let ok = false
+    for i in 0..s.ready.len() {
+        let m = s.ready[i].fork()
+        m.update(payload)
+        if std.crypto.ct_eq(given[..32], m.finish()) { ok = true }
+    }
+    ok
+}
+
+/// `payload`, a dot and its tag.
+pub fn Signer.sign(s: Signer, payload: str) -> str {
+    let out = std.text.with_capacity(payload.len() + 44)
+    out.push(payload)
+    out.push(".")
+    out.push(s.tag(payload))
+    out
+}
+
+/// The payload of text made by [[Signer.sign]], or `None` when it was changed.
+pub fn Signer.open(s: Signer, text: str) -> Option<str> {
+    if text.len() < 44 { return .None }
+    let cut = text.len() - 44
+    let b: [u8] = text
+    if b[cut] != '.' || !s.check(b[..cut], b[cut + 1..]) { return .None }
+    .Some(text[..cut].clone())
+}
+
+/// Like [[Signer.sign]], valid until `expires`, in the unit of your clock.
+pub fn Signer.sign_until(s: Signer, payload: str, expires: u64) -> str { s.sign("~$expires~$payload") }
+
+/// The payload of text made by [[Signer.sign_until]], while `now` is before its end.
+pub fn Signer.open_at(s: Signer, text: str, now: u64) -> Option<str> {
+    let .Some(inner) = s.open(text) else { return .None }
+    if !inner.starts_with("~") { return .None }
+    let end = std.text.find_from(inner, "~", 1) ?? 0
+    if end == 0 { return .None }
+    let expires = std.num.parse_u64(inner[1..end].clone()) ?? 0
+    if now >= expires { return .None }
+    .Some(inner[end + 1..].clone())
+}
+
+/// Encrypts text with AES-256-GCM, and refuses text that was changed.
+///
+/// Secrets rotate as in [[Signer]].
+pub struct Sealer { priv keys: Vec<std.crypto.AesGcmKey>, priv purpose: str }
+
+/// `purpose` names what is sealed. Each secret needs at least 32 bytes.
+pub fn Sealer.new(purpose: str, secrets: [str]) -> Sealer fails { WeakSecret } {
+    let keys: Vec<std.crypto.AesGcmKey> = []
+    for s in secrets {
+        let k = key_for(s, "seal", purpose)?
+        keys.push(std.crypto.AesGcmKey.new(k) catch { _ => fail WeakSecret {} })
+    }
+    if keys.len() == 0 { fail WeakSecret {} }
+    Sealer { keys, purpose: purpose.clone() }
+}
+
+/// `plain` as text safe in cookies and URLs. `nonce` must be 12 fresh random bytes every time: one
+/// used twice gives the content away. Change the secret before 2^32 values.
+pub fn Sealer.seal(s: Sealer, plain: [u8], nonce: [u8; 12]) -> str {
+    let out = std.bytes.Bytes.with_capacity(plain.len + 28)
+    out.push_bytes(nonce)
+    s.keys[0].seal(nonce, s.purpose, plain, mut out) catch { _ => return "" }
+    std.enc.base64_str(out.view_of(), .UrlNoPad)
+}
+
+/// What [[Sealer.seal]] was given, or `None` when no key opens `text`.
+pub fn Sealer.open(s: Sealer, text: str) -> Option<Vec<u8>> {
+    let raw = std.enc.base64_decode_vec(text, .UrlNoPad) catch { _ => return .None }
+    if raw.len() < 28 { return .None }
+    let all: [u8] = raw
+    for i in 0..s.keys.len() {
+        let out = std.bytes.Bytes.new()
+        let ok = try {
+            s.keys[i].open(all[..12], s.purpose, all[12..], mut out)?
+            true
+        } catch { _ => false }
+        if ok { return .Some(out.into_vec()) }
+    }
+    .None
+}

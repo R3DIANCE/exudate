@@ -1,0 +1,77 @@
+/// Picking what a client asked for, and telling it that nothing changed.
+namespace exudate.kit
+
+/// A weak ETag for `body`, from its length and a 64 bit hash. Not a defence against someone who
+/// wants two bodies to look alike.
+pub fn etag(body: [u8]) -> str {
+    let out = "W/\""
+    std.enc.push_hex(mut out, u64_bytes(body.len), 8)
+    std.enc.push_hex(mut out, u64_bytes(std.hash.xxh64(body, 0)), 8)
+    out.push("\"")
+    out
+}
+
+priv fn u64_bytes(v: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { b[i] = ((v >> (56 - 8 * i).to_u32()) & 0xff).to_u8() }
+    b
+}
+
+/// Whether an `If-None-Match` value names `tag`, or is `*`.
+pub fn etag_matches(header: str, tag: str) -> bool {
+    for part in header.split(",") {
+        let p = part.trim()
+        if p == "*" || weakly(p) == weakly(tag) { return true }
+    }
+    false
+}
+
+priv fn weakly(tag: str) -> str { if tag.starts_with("W/") { tag[2..].clone() } else { tag.clone() } }
+
+/// The one of `offered` a client prefers, by an `Accept`, `Accept-Language` or `Accept-Encoding`
+/// value. An empty header takes the first. `None` when everything offered is refused.
+///
+/// `*`, `text/*` and, for languages, `de` for an offered `de-CH` and the other way round all count.
+/// Among equals the first offered wins.
+pub fn preferred(header: str, offered: [str]) -> Option<u64> {
+    if header.trim_view().len == 0 { return if offered.len > 0 { .Some(0) } else { .None } }
+    let best: Option<u64> = .None
+    let best_q: u64 = 0
+    for i in 0..offered.len {
+        let q: u64 = 0
+        let how: u64 = 0
+        for part in header.split(",") {
+            let bits = part.split(";")
+            let fit = closeness(bits[0].trim(), offered[i])
+            if fit > how {
+                how = fit
+                q = 1000
+                for j in 1..bits.len() {
+                    let b = bits[j].trim()
+                    if b.starts_with("q=") || b.starts_with("Q=") { q = quality(b[2..].clone()) }
+                }
+            }
+        }
+        if q > best_q {
+            best_q = q
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// How well a name in the header fits: 4 the same, 3 the same language, 2 the same kind, 1 anything.
+priv fn closeness(asked: str, offered: str) -> u64 {
+    if asked.eq_ignore_ascii_case(offered) { return 4 }
+    let a = std.text.ascii_lower_str(asked)
+    let o = std.text.ascii_lower_str(offered)
+    if a == "*" || a == "*/*" { return 1 }
+    if a.ends_with("/*") { return if o.starts_with(a[..a.len() - 1].clone()) { 2 } else { 0 } }
+    if !a.contains("/") && (o.starts_with("$a-") || a.starts_with("$o-")) { 3 } else { 0 }
+}
+
+/// Thousandths of a `q` value. Anything malformed counts as refused.
+priv fn quality(text: str) -> u64 {
+    let q = std.num.parse_f64(text) catch { _ => return 0 }
+    if q >= 0.0 && q <= 1.0 { (q * 1000.0).to_u64() } else { 0 }
+}

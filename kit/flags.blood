@@ -1,0 +1,55 @@
+/// Feature flags with gradual rollout.
+namespace exudate.kit
+
+/// One flag. `off_for` wins over `on_for`, and both win over `percent`.
+@derive(Eq, Show, std.Json)
+pub struct Flag {
+    pub name: str,
+    /// Share of users that have it, from 0 to 100, with decimals.
+    pub percent: f64 = 0.0,
+    pub on_for: Vec<str> = [],
+    pub off_for: Vec<str> = [],
+}
+
+pub struct Flags { priv all: Map<str, Flag> = Map.new<str, Flag>() }
+
+/// Flags from a JSON list of [[Flag]].
+pub fn Flags.from_json(text: str) -> Flags fails { std.json.Bad } {
+    let f = Flags {}
+    for one in std.json.decode<Vec<Flag>>(text)? { f.set(one.clone()) }
+    f
+}
+
+pub fn Flags.set(mut f: Flags, move flag: Flag) { f.all.insert(flag.name.clone(), move flag) }
+
+/// Whether `who` has the flag. The same user always gets the same answer, and raising the percentage
+/// only ever adds users. A flag nobody set is off.
+pub fn Flags.is_on(f: Flags, name: str, who: str) -> bool {
+    let .Some(flag) = f.all.get_view_str(name) else { return false }
+    for i in 0..flag.off_for.len() { if flag.off_for[i] == who { return false } }
+    for i in 0..flag.on_for.len() { if flag.on_for[i] == who { return true } }
+    share(name, who) < flag.percent
+}
+
+/// One of `choices`, by weight, always the same one for the same user. `None` for no weight at all.
+pub fn Flags.variant(name: str, who: str, choices: [(str, u32)]) -> Option<str> {
+    let total: u64 = 0
+    for c in choices { total += c.1.to_u64() }
+    if total == 0 { return .None }
+    let at = share(name, who) / 100.0 * total.to_f64()
+    let sum: f64 = 0.0
+    for c in choices {
+        sum += c.1.to_f64()
+        if at < sum { return .Some(c.0.clone()) }
+    }
+    .None
+}
+
+/// Where `who` stands for this flag, from 0 up to but not including 100.
+priv fn share(name: str, who: str) -> f64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(name)
+    h.update("\u{0}")
+    h.update(who)
+    (h.finish() % 10000).to_f64() / 100.0
+}

@@ -1,0 +1,105 @@
+namespace exudate.kit
+
+@derive(Valid)
+priv struct Row {
+    @Valid(min: 1, max: 20)
+    sku: str,
+    @Valid(min: 1, max: 99)
+    qty: u32,
+}
+
+@derive(Valid)
+priv struct SignUp {
+    @Valid(format: .Email, max: 60)
+    email: str,
+    @Valid(min: 12, max: 200)
+    password: str,
+    @Valid(min: -5, max: 5)
+    offset: i64,
+    @Valid(max: 100)
+    note: Option<str>,
+    @Valid(min: 1, max: 3)
+    rows: Vec<Row>,
+    @Valid(format: .Slug, max: 2)
+    tags: Vec<str>,
+    checked: bool,
+}
+
+priv fn good() -> SignUp {
+    SignUp {
+        email: "ada@example.com", password: "correct horse battery", offset: -5, note: .None,
+        rows: [Row { sku: "A1", qty: 3 }], tags: ["new", "on-sale"], checked: true,
+    }
+}
+
+test "a valid value has no issues and costs no allocation" {
+    let v = good()
+    assert issues(v).len() == 0
+    let before = std.perf.heap_allocs()
+    for _ in 0..100 { assert issues(v).len() == 0 }
+    assert std.perf.heap_allocs() == before
+}
+
+test "every broken rule is reported with its path" {
+    let v = good()
+    v.email = "ada"
+    v.password = "short"
+    v.offset = -6
+    v.note = .Some("x".repeat(101))
+    v.rows = [Row { sku: "A1", qty: 0 }, Row { sku: "", qty: 1 }]
+    v.tags = ["ok", "Not OK", "third"]
+    let found = issues(v)
+    let paths: Vec<str> = []
+    for i in found { paths.push(i.path.clone()) }
+    assert paths == ["email", "password", "offset", "note", "rows.0.qty", "rows.1.sku", "tags", "tags.1"]
+    assert found[0].message == "must be an email address"
+    assert found[4].message == "must be at least 1"
+    let caught = false
+    try { require_valid(v)? } catch { Invalid { issues } => { caught = issues.len() == 8 } }
+    assert caught
+}
+
+test "limits reach the ends of the number types" {
+    let out: Vec<Issue> = []
+    exudate.kit.internal.check_field(std.i64.MIN, shifted(std.i64.MIN), shifted(std.i64.MAX), 0, "n", mut out)
+    exudate.kit.internal.check_field(std.i64.MAX, shifted(std.i64.MIN), shifted(std.i64.MAX), 0, "n", mut out)
+    exudate.kit.internal.check_field(std.u64.MAX, shifted(std.i64.MIN), shifted(std.i64.MAX), 0, "n", mut out)
+    assert out.len() == 0
+    exudate.kit.internal.check_field(std.u64.MAX, shifted(0), shifted(10), 0, "n", mut out)
+    assert out.len() == 1
+    for v in [std.i64.MIN, -1, 0, 1, std.i64.MAX] { assert unshifted(shifted(v)) == v }
+    Valid.check(0.0f64 / 0.0f64, Rules { min: 0 }, mut out)
+    assert out.len() == 2
+}
+
+test "formats" {
+    for good in ["a@b.co", "first.last+tag@mail.example.com", "o'neil@example.org"] { assert Format.Email.fits(good) }
+    for bad in ["", "@", "a@", "@b.co", "a@b", "a@@b.co", "a b@c.de", ".a@b.co", "a.@b.co", "a..b@c.de", "a@-b.co", "a@b..co", "a@b.co\n"] {
+        assert !Format.Email.fits(bad)
+    }
+    for good in ["https://example.com", "http://localhost:3000/a?b=c#d", "https://a.b-c.de/x"] { assert Format.Url.fits(good) }
+    for bad in ["", "https://", "ftp://a.b", "https://a b", "javascript:alert(1)", "https://a.b:", "https://a.b:x", "https://a.b\\@c", "//a.b", "https://user@host"] {
+        assert !Format.Url.fits(bad)
+    }
+    assert Format.Slug.fits("a-b-2") && !Format.Slug.fits("a--b") && !Format.Slug.fits("-a") && !Format.Slug.fits("A") && !Format.Slug.fits("")
+    assert Format.Uuid.fits("0193f2a4-c1d2-7c3b-9a6e-55aa55aa55aa") && !Format.Uuid.fits("0193f2a4")
+    assert Format.Date.fits("2024-02-29") && !Format.Date.fits("2023-02-29") && !Format.Date.fits("2024-2-9")
+    assert Format.DateTime.fits("2026-01-31T09:30:00Z") && !Format.DateTime.fits("2026-01-31")
+    assert Format.Digits.fits("0042") && !Format.Digits.fits("4 2") && !Format.Digits.fits("")
+    assert Format.Alphanumeric.fits("a1") && !Format.Alphanumeric.fits("a_1")
+    assert Format.NotBlank.fits(" x ") && !Format.NotBlank.fits("  \t")
+}
+
+test "the deriver knows every format by its place" {
+    assert std.Variants.at<Format>(place_of("Any")) == .Some(Format.Any)
+    assert std.Variants.at<Format>(place_of("NotBlank")) == .Some(Format.NotBlank)
+    assert std.Variants.at<Format>(place_of("Email")) == .Some(Format.Email)
+    assert std.Variants.at<Format>(place_of("Url")) == .Some(Format.Url)
+    assert std.Variants.at<Format>(place_of("Uuid")) == .Some(Format.Uuid)
+    assert std.Variants.at<Format>(place_of("Slug")) == .Some(Format.Slug)
+    assert std.Variants.at<Format>(place_of("Digits")) == .Some(Format.Digits)
+    assert std.Variants.at<Format>(place_of("Alphanumeric")) == .Some(Format.Alphanumeric)
+    assert std.Variants.at<Format>(place_of("Date")) == .Some(Format.Date)
+    assert std.Variants.at<Format>(place_of("DateTime")) == .Some(Format.DateTime)
+    assert std.Variants.count<Format>() == 10
+}

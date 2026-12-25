@@ -1,0 +1,133 @@
+/// Running five pieces of middleware around a handler. Each one counts up before the handler and
+/// marks the reply after it.
+///
+/// - `layers`: a wrapper around the next service, stacked in `provide`. An onion with
+///   every `next` known to the compiler.
+/// - `next()`: the onion as a list of functions that call the rest of the list.
+/// - `hook lists`: flat lists of functions before and after the handler.
+namespace bench
+
+priv struct Ctx { n: u64 = 0, path: str = "" }
+priv struct Reply { status: u16 = 200, marks: u64 = 0 }
+
+priv service Handler {
+    fn run(mut c: Ctx) -> Reply
+}
+priv layer Handler.Base: Handler {
+    fn run(mut c: Ctx) -> Reply { Reply { marks: c.n + c.path.len() } }
+}
+priv layer Handler.Wrap(by: u64): Handler needs { Handler } {
+    fn run(mut c: Ctx) -> Reply {
+        c.n += by
+        let r = Handler.run(mut c)
+        r.marks = r.marks * 3 + by
+        r
+    }
+}
+
+priv struct Chain { steps: Vec<Step> = [] }
+priv struct Step { by: u64, run: fn(Chain, u64, mut Ctx) -> Reply }
+
+priv fn chain_wrap(chain: Chain, at: u64, mut c: Ctx) -> Reply {
+    let by = chain.steps[at].by
+    c.n += by
+    let run = chain.steps[at + 1].run
+    let r = run(chain, at + 1, mut c)
+    r.marks = r.marks * 3 + by
+    r
+}
+priv fn chain_end(chain: Chain, at: u64, mut c: Ctx) -> Reply {
+    Reply { marks: c.n + c.path.len() }
+}
+
+priv struct Before { by: u64, run: fn(u64, mut Ctx) -> Option<Reply> }
+priv struct After { by: u64, run: fn(u64, mut Reply) }
+
+priv fn before(by: u64, mut c: Ctx) -> Option<Reply> {
+    c.n += by
+    .None
+}
+priv fn after(by: u64, mut r: Reply) { r.marks = r.marks * 3 + by }
+
+priv fn hooks(pre: Vec<Before>, post: Vec<After>, mut c: Ctx) -> Reply {
+    for i in 0..pre.len() {
+        let run = pre[i].run
+        if run(pre[i].by, mut c) is .Some(early) { return early }
+    }
+    let r = Reply { marks: c.n + c.path.len() }
+    for i in 0..post.len() {
+        let run = post[i].run
+        run(post[i].by, mut r)
+    }
+    r
+}
+
+priv fn pipeline(mut r: Report) {
+    let g = "middleware, 5 deep"
+    let path = "/api/v1/users/42"
+    let one: u64 = 1
+    provide { Handler.Base, Handler.Wrap(1), Handler.Wrap(2), Handler.Wrap(3), Handler.Wrap(4), Handler.Wrap(5) } {
+        r.time(g, "layers", { =>
+            let c = Ctx { n: one.black_box(), path: path.clone() }
+            Handler.run(mut c).marks
+        })
+    }
+    let chain = Chain {}
+    for i in 0..5u64 { chain.steps.push(Step { by: 5 - i, run: chain_wrap }) }
+    chain.steps.push(Step { by: 0, run: chain_end })
+    r.time(g, "next()", { =>
+        let c = Ctx { n: one.black_box(), path: path.clone() }
+        let run = chain.steps[0].run
+        run(chain, 0, mut c).marks
+    })
+    let pre: Vec<Before> = []
+    let post: Vec<After> = []
+    for i in 0..5u64 {
+        pre.push(Before { by: 5 - i, run: before })
+        post.push(After { by: i + 1, run: after })
+    }
+    r.time(g, "hook lists", { =>
+        let c = Ctx { n: one.black_box(), path: path.clone() }
+        hooks(pre, post, mut c).marks
+    })
+}
+
+// Values that middleware leaves for the handler.
+
+priv struct Known { user: u64 = 0, tenant: u64 = 0, role: u64 = 0, trace: u64 = 0, lang: u64 = 0 }
+
+priv fn context(mut r: Report) {
+    let g = "context, 5 values set and read"
+    let one: u64 = 1
+    r.time(g, "typed fields", { =>
+        let k = Known {}
+        k.user = one.black_box()
+        k.tenant = 2
+        k.role = 3
+        k.trace = 4
+        k.lang = 5
+        k.user.black_box() + k.tenant.black_box() * 2 + k.role.black_box() * 3 + k.trace.black_box() * 4 + k.lang.black_box() * 5
+    })
+    let names: Vec<str> = ["user", "tenant", "role", "trace", "lang"]
+    r.time(g, "hash map by name", { =>
+        let m: Map<str, u64> = Map.new<str, u64>()
+        for i in 0..5u64 { m.insert(names[i].clone(), i + one.black_box()) }
+        let sum: u64 = 0
+        for i in 0..5u64 { sum += (m.get_cloned_str(names[i]) ?? 0) * (i + 1) }
+        sum
+    })
+    r.time(g, "list by name", { =>
+        let m: Vec<(str, u64)> = []
+        for i in 0..5u64 { m.push((names[i].clone(), i + one.black_box())) }
+        let sum: u64 = 0
+        for i in 0..5u64 {
+            for j in 0..m.len() {
+                if m[j].0 == names[i] {
+                    sum += m[j].1 * (i + 1)
+                    break
+                }
+            }
+        }
+        sum
+    })
+}

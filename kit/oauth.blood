@@ -1,0 +1,79 @@
+/// Signing in with another service: the OAuth 2.1 authorization code flow with PKCE.
+///
+/// These are the parts that need no network. Send the form of [[OAuthLogin.finish]] to the token
+/// address with any HTTP client. ID tokens signed with RS256 cannot be checked, `std.crypto` has no
+/// RSA: ask the userinfo address instead.
+namespace exudate.kit
+
+/// A service to sign in with.
+@derive(Eq, Show)
+pub struct OAuthProvider {
+    /// Where the user signs in.
+    pub authorize_url: str,
+    pub client_id: str,
+    /// Your address the user comes back to.
+    pub redirect_url: str,
+    pub scopes: Vec<str> = [],
+}
+
+/// A login under way. Keep [[OAuthLogin.remember]] in a cookie made with [[Sealer]].
+@derive(Eq, Show)
+pub struct OAuthLogin { priv state: str, priv verifier: str }
+
+@derive(Eq, Show, Copy)
+pub enum OAuthProblem {
+    /// The answer does not belong to this login. Someone may be passing off their own.
+    WrongState,
+    /// The user or the service said no.
+    Refused,
+    /// There is no code in the answer.
+    NoCode,
+}
+
+/// Starts a login from 32 random bytes for each value.
+pub fn OAuthLogin.new(state: [u8; 32], verifier: [u8; 32]) -> OAuthLogin {
+    OAuthLogin { state: std.enc.base64_str(state, .UrlNoPad), verifier: std.enc.base64_str(verifier, .UrlNoPad) }
+}
+
+/// The address to send the user to.
+pub fn OAuthLogin.url(l: OAuthLogin, p: OAuthProvider) -> str {
+    let out = p.authorize_url.clone()
+    let join = if out.contains("?") { "&" } else { "?" }
+    let challenge = std.enc.base64_str(std.crypto.sha256(l.verifier), .UrlNoPad)
+    let fields: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", p.client_id.clone()), ("redirect_uri", p.redirect_url.clone()),
+        ("scope", std.text.join(p.scopes, " ")), ("state", l.state.clone()), ("code_challenge", challenge), ("code_challenge_method", "S256"),
+    ]
+    for f in fields {
+        out.push(join)
+        join = "&"
+        std.url.encode_component(mut out, f.0)
+        out.push("=")
+        std.url.encode_component(mut out, f.1)
+    }
+    out
+}
+
+/// The login as text, to be sealed.
+pub fn OAuthLogin.remember(l: OAuthLogin) -> str { "${l.state}.${l.verifier}" }
+
+/// The login from [[OAuthLogin.remember]].
+pub fn OAuthLogin.recall(text: str) -> Option<OAuthLogin> {
+    let parts = text.split(".")
+    if parts.len() != 2 || parts[0].len() != 43 || parts[1].len() != 43 { return .None }
+    .Some(OAuthLogin { state: parts[0].clone(), verifier: parts[1].clone() })
+}
+
+/// Checks the query the user came back with, and gives the form to send to the token address.
+pub fn OAuthLogin.finish(l: OAuthLogin, p: OAuthProvider, query: str) -> str fails { OAuthProblem } {
+    let state = std.url.query_param(query, "state") ?? ""
+    if !std.crypto.ct_eq(state, l.state) { fail OAuthProblem.WrongState }
+    if (std.url.query_param(query, "error") ?? "").len() > 0 { fail OAuthProblem.Refused }
+    let code = std.url.query_param(query, "code") ?? ""
+    if code.len() == 0 { fail OAuthProblem.NoCode }
+    let out = ""
+    for f in [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", p.redirect_url.clone()), ("client_id", p.client_id.clone()), ("code_verifier", l.verifier.clone())] {
+        std.url.push_query(mut out, f.0, f.1)
+    }
+    out
+}

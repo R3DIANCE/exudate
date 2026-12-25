@@ -1,0 +1,175 @@
+/// Reading query strings and cookies, signing them, and keeping sessions.
+namespace bench
+
+// Query strings: one page number and one search term out of the string.
+
+priv fn unescaped(q: [u8], from: u64, to: u64) -> str {
+    let out = std.text.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let b = q[i]
+        if b == '+' { out.push_byte(32u8) }
+        else if b == '%' && i + 2 < to {
+            let hi = std.enc.hex_nibble(q[i + 1]) ?? 0
+            let lo = std.enc.hex_nibble(q[i + 2]) ?? 0
+            let v = hi * 16 + lo
+            if v < 128 { out.push_byte(v) }
+            i += 2
+        } else if b < 128 { out.push_byte(b) }
+        i += 1
+    }
+    out
+}
+
+/// Looks for one name and decodes only its value.
+priv fn scan(q: [u8], name: [u8]) -> Option<str> {
+    let i: u64 = 0
+    while i < q.len {
+        let end = std.bytes.find_byte(q, i, q.len, '&')
+        if end - i > name.len && q[i + name.len] == '=' && std.bytes.eq(q[i..i + name.len], name) {
+            return .Some(unescaped(q, i + name.len + 1, end))
+        }
+        i = end + 1
+    }
+    .None
+}
+
+priv fn query(mut r: Report) {
+    let short = "page=3&q=red+shoes"
+    let long = "sort=price&dir=asc&page=3&size=40&color=red&color=blue&brand=acme&q=red+shoes&min=10&max=250&stock=1&lang=en"
+    let cases: Vec<(str, str)> = [("query, 2 fields", short), ("query, 12 fields", long)]
+    for i in 0..cases.len() {
+        let g = cases[i].0.clone()
+        let text = cases[i].1.clone()
+        r.time(g, "scan for the name", { =>
+            let page = scan(text, "page") ?? ""
+            let term = scan(text, "q") ?? ""
+            page.len() * 100 + term.len()
+        })
+        r.time(g, "list of all pairs", { =>
+            let pairs = http.Form.parse(text)
+            let page = http.Form.get_cloned(pairs, "page") ?? ""
+            let term = http.Form.get_cloned(pairs, "q") ?? ""
+            page.len() * 100 + term.len()
+        })
+        r.time(g, "hash map of all pairs", { =>
+            let m: Map<str, str> = Map.new<str, str>()
+            for (k, v) in http.Form.parse(text) { m.insert(k.clone(), v.clone()) }
+            let page = m.get_cloned_str("page") ?? ""
+            let term = m.get_cloned_str("q") ?? ""
+            page.len() * 100 + term.len()
+        })
+    }
+}
+
+// Cookies.
+
+priv fn cookies(mut r: Report) {
+    let short = "sid=0193f2a4c1d27c3b9a6e; theme=dark"
+    let long = "_ga=GA1.1.1234567.1700000000; consent=yes; theme=dark; lang=en-GB; ab_7=b; ab_9=a; seen=1; tz=Europe%2FBerlin; cart=9f8e7d; sid=0193f2a4c1d27c3b9a6e"
+    let cases: Vec<(str, str)> = [("cookies, 2 sent, 1 read", short), ("cookies, 10 sent, 1 read", long)]
+    for i in 0..cases.len() {
+        let g = cases[i].0.clone()
+        let text = cases[i].1.clone()
+        r.time(g, "scan for the name", { => (http.Cookie.get(text, "sid") ?? "").len() })
+        r.time(g, "hash map of all cookies", { =>
+            let m: Map<str, str> = Map.new<str, str>()
+            for part in text.split("; ") {
+                let eq = std.text.find(part, "=") ?? part.len()
+                if eq < part.len() { m.insert(part[..eq].clone(), part[eq + 1..].clone()) }
+            }
+            (m.get_cloned_str("sid") ?? "").len()
+        })
+    }
+}
+
+priv fn signing(mut r: Report) {
+    let secret = "0123456789abcdef0123456789abcdef"
+    let id = "0193f2a4-c1d2-7c3b-9a6e-55aa55aa55aa"
+    let g = "sign and check a 36 byte cookie"
+    r.time(g, "HMAC-SHA256, key set up each time", { =>
+        let tag = std.crypto.hmac_sha256(secret, id)
+        let text = "$id.${std.enc.base64_str(tag, .UrlNoPad)}"
+        if check_hmac(std.crypto.HmacSha256.new(secret), text) { 1 } else { 0 }
+    })
+    let ready = std.crypto.HmacSha256.new(secret)
+    r.time(g, "HMAC-SHA256, key prepared once", { =>
+        let m = ready.fork()
+        m.update(id)
+        let tag = m.finish()
+        let text = "$id.${std.enc.base64_str(tag, .UrlNoPad)}"
+        if check_hmac(ready.fork(), text) { 1 } else { 0 }
+    })
+    r.time(g, "http.Cookie.sign, BLAKE3 keyed", { =>
+        let text = http.Cookie.sign(secret, id)
+        if http.Cookie.verify(secret, text) is .Some(_) { 1 } else { 0 }
+    })
+}
+
+priv fn check_hmac(move m: std.crypto.HmacSha256, text: str) -> bool {
+    let dot = std.text.rfind(text, ".") ?? 0
+    if dot == 0 { return false }
+    m.update(text[..dot])
+    let want = m.finish()
+    let got: [u8; 33] = [0u8; 33]
+    let n = std.enc.base64_decode_into(text[dot + 1..], .UrlNoPad, mut got) ?? 0
+    n == 32 && std.crypto.ct_eq(got[..32], want)
+}
+
+// Sessions: find the session of a request, read one field, change another.
+
+@derive(std.Json)
+priv struct Visit { user: u64, name: str, cart: Vec<u64>, views: u64 }
+
+priv fn sessions(mut r: Report) {
+    let g = "session, read and write"
+    let v = Visit { user: 7, name: "Ada Lovelace", cart: [1, 2, 3], views: 0 }
+    let typed: Map<str, Visit> = Map.new<str, Visit>()
+    let texts: Map<str, str> = Map.new<str, str>()
+    let ids: Vec<str> = []
+    for i in 0..1000u64 {
+        ids.push("0193f2a4c1d27c3b9a6e${100000 + i}")
+        typed.insert(ids[i].clone(), v.clone())
+        texts.insert(ids[i].clone(), std.json.encode(v))
+    }
+    let at: u64 = 0
+    r.time(g, "typed values in memory", { =>
+        at = (at + 7) % 1000
+        match typed.index_of_opt(ids[at]) {
+            .Some(i) => {
+                let s = typed.values_view_mut()
+                s[i].views += 1
+                s[i].user
+            }
+            .None => 0,
+        }
+    })
+    r.time(g, "JSON text in a store", { =>
+        at = (at + 7) % 1000
+        try {
+            let s = std.json.decode<Visit>(texts.get_cloned_str(ids[at]) ?? "")?
+            s.views += 1
+            let user = s.user
+            texts.insert(ids[at].clone(), std.json.encode(s))
+            user
+        } catch { _ => 0 }
+    })
+    let key = std.crypto.AesGcmKey.new("0123456789abcdef0123456789abcdef") catch { _ => return }
+    let nonce: [u8; 12] = [7u8; 12]
+    let sealed = std.bytes.Bytes.new()
+    key.seal(nonce, "", std.json.encode(v), mut sealed) catch { _ => return }
+    let cookie = std.enc.base64_str(sealed.view_of(), .UrlNoPad)
+    r.time(g, "sealed in the cookie", { =>
+        try {
+            let raw = std.enc.base64_decode_vec(cookie, .UrlNoPad)?
+            let plain = std.bytes.Bytes.new()
+            key.open(nonce, "", raw, mut plain)?
+            let s = std.json.decode_bytes<Visit>(plain.view_of())?
+            s.views += 1
+            let out = std.bytes.Bytes.new()
+            key.seal(nonce, "", std.json.encode(s), mut out)?
+            let text = std.enc.base64_str(out.view_of(), .UrlNoPad)
+            if text.len() > 0 { s.user } else { 0 }
+        } catch { _ => 0 }
+    })
+}

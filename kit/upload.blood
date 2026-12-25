@@ -1,0 +1,216 @@
+/// `multipart/form-data`: forms with files.
+namespace exudate.kit
+
+@derive(Copy, Eq, Show)
+pub struct UploadLimits {
+    pub max_parts: u64 = 100,
+    /// Bytes of one part.
+    pub max_part: u64 = 10_485_760,
+    /// Bytes of the headers of one part.
+    pub max_head: u64 = 8192,
+}
+
+@derive(Eq, Show, Copy)
+pub enum BadUpload {
+    /// Not `multipart/form-data`, or no usable boundary.
+    NotMultipart,
+    /// The body ends early or does not follow the format.
+    Malformed { at: u64 },
+    TooManyParts,
+    PartTooLarge { at: u64 },
+}
+
+/// One field or file. Its content stays in the body, see [[Part.bytes]].
+@derive(Eq, Show)
+pub struct Part {
+    pub name: str,
+    /// The name the client gave a file, without any folders. Never use it as a path.
+    pub filename: Option<str>,
+    /// What the client says it is. See [[file_kind]] for what it looks like.
+    pub content_type: str,
+    pub from: u64,
+    pub to: u64,
+}
+
+pub fn Part.len(p: Part) -> u64 { p.to - p.from }
+
+/// The content, where `body` is the one [[parse_upload]] was given.
+pub fn Part.bytes(p: Part, body: [u8]) -> [u8] from { body } {
+    if p.to <= body.len && p.from <= p.to { body[p.from..p.to] } else { body[0..0] }
+}
+
+/// The content of a text field.
+pub fn Part.text(p: Part, body: [u8]) -> str fails { std.Malformed } { std.text.from_utf8_slice(p.bytes(body))? }
+
+/// The boundary in a `Content-Type` value.
+priv fn boundary_of(content_type: str) -> Option<str> {
+    let semi = std.text.find(content_type, ";") ?? 0
+    if semi == 0 || !content_type[..semi].trim().eq_ignore_ascii_case("multipart/form-data") { return .None }
+    let .Some(b) = param_of(content_type, "boundary") else { return .None }
+    if b.len() == 0 || b.len() > 70 { return .None }
+    let raw: [u8] = b
+    for c in raw { if c <= ' ' && c != ' ' || c >= 127 { return .None } }
+    .Some(b)
+}
+
+/// A parameter of a header value such as `form-data; name="a"`, with or without quotes.
+priv fn param_of(value: str, name: str) -> Option<str> {
+    let b: [u8] = value
+    let i = std.bytes.find_byte(b, 0, b.len, ';')
+    while i < b.len {
+        i += 1
+        while i < b.len && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        let k0 = i
+        while i < b.len && b[i] != '=' && b[i] != ';' { i += 1 }
+        let key = value[k0..i].trim()
+        let out = ""
+        if i < b.len && b[i] == '=' {
+            i += 1
+            if i < b.len && b[i] == '"' {
+                i += 1
+                let from = i
+                while i < b.len && b[i] != '"' {
+                    if b[i] == '\\' && i + 1 < b.len && (b[i + 1] == '"' || b[i + 1] == '\\') {
+                        out.push(value[from..i])
+                        i += 1
+                        from = i
+                    }
+                    i += 1
+                }
+                if i >= b.len { return .None }
+                out.push(value[from..i])
+                i = std.bytes.find_byte(b, i, b.len, ';')
+            } else {
+                let from = i
+                i = std.bytes.find_byte(b, i, b.len, ';')
+                out = value[from..i].trim()
+            }
+        }
+        if key.eq_ignore_ascii_case(name) { return .Some(out) }
+    }
+    .None
+}
+
+/// The parts of `body`, in order. Nothing is copied but names.
+pub fn parse_upload(content_type: str, body: [u8], limits: UploadLimits = UploadLimits {}) -> Vec<Part> fails { BadUpload } {
+    let .Some(mark) = boundary_of(content_type) else { fail BadUpload.NotMultipart }
+    let first = "--$mark"
+    let next = "\r\n--$mark"
+    let parts: Vec<Part> = []
+    let at: u64 = 0
+    if !starts_at(body, 0, first) {
+        at = find_bytes(body, 0, next)
+        if at == body.len { fail BadUpload.Malformed { at: 0 } }
+        at += 2
+    }
+    at += first.len()
+    while true {
+        if starts_at(body, at, "--") { return parts }
+        while at < body.len && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if !starts_at(body, at, "\r\n") { fail BadUpload.Malformed { at } }
+        if parts.len() >= limits.max_parts { fail BadUpload.TooManyParts }
+        // The line break before the first header also ends the line of the boundary.
+        let head_end = find_bytes(body, at, "\r\n\r\n")
+        if head_end == body.len || head_end - at > limits.max_head { fail BadUpload.Malformed { at } }
+        let head = std.text.from_utf8_slice(body[at..head_end]) catch { _ => fail BadUpload.Malformed { at } }
+        let from = head_end + 4
+        let to = find_bytes(body, from, next)
+        if to == body.len { fail BadUpload.Malformed { at: from } }
+        if to - from > limits.max_part { fail BadUpload.PartTooLarge { at: from } }
+        let part = Part { name: "", filename: .None, content_type: "text/plain", from, to }
+        let named = false
+        for line in head.split("\r\n") {
+            let colon = std.text.find(line, ":") ?? 0
+            if colon == 0 { continue }
+            let value = line[colon + 1..].trim()
+            if line[..colon].clone().eq_ignore_ascii_case("content-disposition") {
+                if param_of(value, "name") is .Some(n) {
+                    part.name = n
+                    named = true
+                }
+                if param_of(value, "filename") is .Some(f) { part.filename = .Some(base_name(f)) }
+            } else if line[..colon].clone().eq_ignore_ascii_case("content-type") {
+                part.content_type = value
+            }
+        }
+        if !named { fail BadUpload.Malformed { at } }
+        parts.push(part)
+        at = to + next.len()
+    }
+    parts
+}
+
+/// The last piece of a path, whichever way the slashes lean.
+priv fn base_name(f: str) -> str {
+    let b: [u8] = f
+    let from: u64 = 0
+    for i in 0..b.len { if b[i] == '/' || b[i] == '\\' { from = i + 1 } }
+    let name = f[from..].clone()
+    if name == ".." || name == "." { "" } else { name.replace("\u{0}", "") }
+}
+
+priv fn starts_at(b: [u8], at: u64, want: [u8]) -> bool {
+    at <= b.len && b.len - at >= want.len && std.bytes.eq(b[at..at + want.len], want)
+}
+
+priv fn find_bytes(b: [u8], from: u64, want: [u8]) -> u64 {
+    let i = from
+    while i < b.len {
+        i = std.bytes.find_byte(b, i, b.len, want[0])
+        if starts_at(b, i, want) { return i }
+        i += 1
+    }
+    b.len
+}
+
+/// What to accept in one file field.
+pub struct FileRule {
+    pub field: str,
+    pub max_bytes: u64 = 10_485_760,
+    pub max_files: u64 = 1,
+    pub required: bool = true,
+    /// Kinds as [[file_kind]] names them, such as `image/png`. Empty allows all.
+    pub kinds: Vec<str> = [],
+    /// Endings without the dot, in lower case. Empty allows all.
+    pub endings: Vec<str> = [],
+}
+
+/// Checks the files of one field. Text fields are left alone.
+pub fn check_files(parts: [Part], body: [u8], rule: FileRule) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    let count: u64 = 0
+    for p in parts {
+        if p.name != rule.field { continue }
+        let .Some(filename) = p.filename else { continue }
+        count += 1
+        let path = rule.field.clone()
+        if p.len() > rule.max_bytes { out.push(Issue { path: path.clone(), message: "is larger than ${rule.max_bytes} bytes" }) }
+        if rule.endings.len() > 0 {
+            let dot = std.text.rfind(filename, ".") ?? filename.len()
+            let ending = if dot < filename.len() { std.text.ascii_lower_str(filename[dot + 1..].clone()) } else { "" }
+            if !rule.endings.contains(ending) { out.push(Issue { path: path.clone(), message: "has an ending that is not allowed" }) }
+        }
+        if rule.kinds.len() > 0 && !rule.kinds.contains(file_kind(p.bytes(body))) {
+            out.push(Issue { path, message: "is not a kind of file that is allowed" })
+        }
+    }
+    if count == 0 && rule.required { out.push(Issue { path: rule.field.clone(), message: "needs a file" }) }
+    if count > rule.max_files { out.push(Issue { path: rule.field.clone(), message: "has more than ${rule.max_files} files" }) }
+    out
+}
+
+/// The kind of a file by its first bytes, or `application/octet-stream` when they say nothing. Names
+/// and content types come from the client, this does not. It still proves no more than that the file
+/// starts like one of that kind.
+pub fn file_kind(b: [u8]) -> str {
+    if starts_at(b, 0, [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { "image/png" }
+    else if starts_at(b, 0, [0xffu8, 0xd8, 0xff]) { "image/jpeg" }
+    else if starts_at(b, 0, "GIF87a") || starts_at(b, 0, "GIF89a") { "image/gif" }
+    else if starts_at(b, 0, "RIFF") && starts_at(b, 8, "WEBP") { "image/webp" }
+    else if starts_at(b, 4, "ftypavif") { "image/avif" }
+    else if starts_at(b, 4, "ftyp") { "video/mp4" }
+    else if starts_at(b, 0, "%PDF-") { "application/pdf" }
+    else if starts_at(b, 0, [0x50u8, 0x4b, 0x03, 0x04]) { "application/zip" }
+    else if starts_at(b, 0, [0x1fu8, 0x8b]) { "application/gzip" }
+    else { "application/octet-stream" }
+}

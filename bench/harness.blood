@@ -1,0 +1,84 @@
+/// Times candidates in turn, round after round, so that a busy moment on the machine hits all of
+/// them alike.
+namespace bench
+
+/// Samples of one candidate.
+pub struct Line {
+    pub group: str,
+    pub name: str,
+    /// Nanoseconds per operation, one entry per round.
+    pub ns: Vec<f64> = [],
+    /// Heap allocations and bytes per operation, from the last round.
+    pub allocs: f64 = 0.0,
+    pub bytes: f64 = 0.0,
+    /// What the candidate computed. Equal work must give equal results.
+    pub check: u64 = 0,
+}
+
+pub struct Report {
+    pub lines: Vec<Line> = [],
+    /// Nanoseconds to spend on one sample.
+    pub budget_ns: u64 = 10_000_000,
+}
+
+/// Runs `f` until the budget is used and records one sample. `f` returns a value derived from its
+/// work, so the compiler cannot drop it. Candidates of one group must
+/// return the same value, which [[Report.table]] prints.
+pub fn Report.time(mut r: Report, group: str, name: str, f: () -> u64 from { f }) {
+    let check = f()
+    // Find an iteration count that fills the budget.
+    let n: u64 = 1
+    while true {
+        let t0 = std.perf.now_ns()
+        for _ in 0..n { let _ = f().black_box() }
+        let took = std.perf.now_ns() - t0
+        if took * 8 >= r.budget_ns { 
+            n = std.num.max(1u64, n * r.budget_ns / std.num.max(took, 1u64))
+            break
+        }
+        n *= 4
+    }
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let t0 = std.perf.now_ns()
+    for _ in 0..n { let _ = f().black_box() }
+    let took = std.perf.now_ns() - t0
+    let a1 = std.perf.heap_allocs()
+    let b1 = std.perf.heap_bytes()
+    let at = r.slot(group, name)
+    r.lines[at].ns.push(took.to_f64() / n.to_f64())
+    r.lines[at].allocs = (a1 - a0).to_f64() / n.to_f64()
+    r.lines[at].bytes = (b1 - b0).to_f64() / n.to_f64()
+    r.lines[at].check = check
+}
+
+/// Records a figure that is not a time, such as a hit ratio or a compressed size.
+pub fn Report.note(mut r: Report, group: str, name: str, value: u64) {
+    let at = r.slot(group, name)
+    r.lines[at].check = value
+}
+
+priv fn Report.slot(mut r: Report, group: str, name: str) -> u64 {
+    for i in 0..r.lines.len() {
+        if r.lines[i].group == group && r.lines[i].name == name { return i }
+    }
+    r.lines.push(Line { group: group.clone(), name: name.clone() })
+    r.lines.len() - 1
+}
+
+priv fn fixed(x: f64) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// One line per candidate: median, fastest and slowest round, allocations, bytes, result.
+pub fn Report.table(r: Report) -> str {
+    let out = "| group | candidate | ns/op | min | max | allocs/op | bytes/op | result |\n|---|---|---|---|---|---|---|---|\n"
+    for line in r.lines {
+        let ns = line.ns.clone()
+        ns.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        let (mid, lo, hi) = if ns.len() == 0 { (0.0f64, 0.0f64, 0.0f64) } else { (ns[ns.len() / 2], ns[0], ns[ns.len() - 1]) }
+        out.push("| ${line.group} | ${line.name} | ${fixed(mid)} | ${fixed(lo)} | ${fixed(hi)} | ${fixed(line.allocs)} | ${fixed(line.bytes)} | ${line.check} |\n")
+    }
+    out
+}

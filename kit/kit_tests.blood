@@ -1,0 +1,366 @@
+namespace exudate.kit
+
+priv const ONE: str = "0123456789abcdef0123456789abcdef"
+priv const TWO: str = "fedcba9876543210fedcba9876543210"
+
+test "signing accepts its own text and nothing else" {
+    let s = Signer.new("session", [ONE])?
+    let text = s.sign("user.42")
+    assert s.open(text) == .Some("user.42")
+    let raw: [u8] = text
+    // Every single changed character is refused.
+    for i in 0..raw.len {
+        let b = Vec.new<u8>()
+        b.push_bytes(raw)
+        b[i] = if b[i] == 'A' { 'B' } else { 'A' }
+        assert s.open(b.to_str()?) is .None
+    }
+    for bad in ["", ".", "user.42", "user.42.", text[1..].clone(), "${text}A"] { assert s.open(bad) is .None }
+    assert Signer.new("other", [ONE])?.open(text) is .None
+    assert Signer.new("session", [TWO])?.open(text) is .None
+    assert s.open(s.sign("")) == .Some("")
+}
+
+test "a new secret signs while the old one still checks" {
+    let old = Signer.new("session", [ONE])?
+    let both = Signer.new("session", [TWO, ONE])?
+    assert both.open(old.sign("a")) == .Some("a")
+    assert old.open(both.sign("a")) is .None
+    let weak = false
+    try { let _ = Signer.new("session", ["short"])? } catch { WeakSecret { .. } => { weak = true } }
+    assert weak
+}
+
+test "signed text can end" {
+    let s = Signer.new("mail", [ONE])?
+    let text = s.sign_until("a~b", 100)
+    assert s.open_at(text, 99) == .Some("a~b")
+    assert s.open_at(text, 100) is .None
+    assert s.open_at(s.sign("a~b"), 1) is .None
+}
+
+test "sealing hides and protects" {
+    let s = Sealer.new("cookie", [ONE])?
+    let nonce: [u8; 12] = [9u8; 12]
+    let text = s.seal("hello", nonce)
+    assert !text.contains("hello")
+    assert s.open(text) == .Some([104u8, 101, 108, 108, 111])
+    assert Sealer.new("cookie", [TWO, ONE])?.open(text) is .Some(_)
+    assert Sealer.new("cookie", [TWO])?.open(text) is .None
+    assert Sealer.new("other", [ONE])?.open(text) is .None
+    let raw: [u8] = text
+    for i in 0..raw.len {
+        let b = Vec.new<u8>()
+        b.push_bytes(raw)
+        b[i] = if b[i] == 'A' { 'B' } else { 'A' }
+        assert s.open(b.to_str()?) is .None
+    }
+    for bad in ["", "AAAA", "%%%"] { assert s.open(bad) is .None }
+}
+
+test "passwords" {
+    let cheap = PasswordCost { memory_kib: 64, passes: 1 }
+    let stored = hash_password("correct horse", [7u8; 16], cheap)?
+    assert stored.starts_with("$$argon2id$$v=19$$m=64,t=1,p=1$$")
+    assert check_password("correct horse", stored)
+    assert !check_password("correct horsE", stored)
+    assert !check_password("", stored)
+    for bad in ["", "$$argon2id$$", "$$argon2id$$v=19$$m=99999999,t=1,p=1$$BwcHBwcHBwcHBwcHBwcHBw$$AA", "$$argon2i$$v=19$$m=64,t=1,p=1$$a$$b", stored.replace("m=64", "m=65")] {
+        assert !check_password("correct horse", bad)
+    }
+}
+
+test "basic credentials" {
+    assert basic_credentials("Basic YWRhOnA6dw==") == .Some(("ada", "p:w"))
+    assert basic_credentials("basic YWRhOg==") == .Some(("ada", ""))
+    for bad in ["", "Basic", "Basic ", "Bearer YWRhOnA=", "Basic ???", "Basic YWRh"] { assert basic_credentials(bad) is .None }
+}
+
+test "API keys" {
+    let keys = ApiKeys {}
+    let key = ApiKeys.key_of("live_", [3u8; 32])
+    assert key.starts_with("live_") && key.len() == 48
+    keys.add(ApiKeys.hash(key), KeyInfo { owner: "ada", scopes: ["posts.*"], expires: .Some(100) })
+    match keys.find(key, 99) {
+        .Some(info) => { assert info.owner == "ada" && covers(info.scopes[0], "posts.edit") }
+        .None => { assert false }
+    }
+    assert keys.find(key, 100) is .None
+    assert keys.find("live_x", 1) is .None
+    assert keys.remove(ApiKeys.hash(key)) && keys.len() == 0
+}
+
+test "roles grant, include and do not loop" {
+    let a = Access {}
+    a.grant("reader", "posts.read")
+    a.grant("editor", "posts.*")
+    a.include("editor", "reader")
+    a.include("reader", "editor-loop")
+    a.include("editor-loop", "reader")
+    a.grant("root", "*")
+    assert a.allows(["reader"], "posts.read") && !a.allows(["reader"], "posts.edit")
+    assert a.allows(["editor"], "posts.edit") && !a.allows(["editor"], "users.edit")
+    assert a.allows(["nobody", "root"], "users.edit")
+    assert !a.allows([], "posts.read") && !a.allows(["ghost"], "posts.read")
+    assert !covers("posts.*", "posts") && !covers("posts.*", "posts.") && !covers("post.*", "posts.read")
+}
+
+test "webhook signatures of others" {
+    let body = "{\"test\":1}"
+    let sig = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert github_signed("It's a Secret to Everybody", "Hello, World!", sig)
+    assert !github_signed("It's a Secret to Everybody", "Hello, World?", sig)
+    assert !github_signed("x", "Hello, World!", sig) && !github_signed("x", "", "") && !github_signed("x", "", "sha256=")
+    let stripe = "t=1614265330,v0=00,v1=1dbe6df434b21786ff8144e3bbce9908c6170544f71bc4fb1e8731aefba97bd6"
+    assert stripe_signed("whsec_test", body, stripe, 1614265400)
+    assert !stripe_signed("whsec_test", body, stripe, 1614265900)
+    assert !stripe_signed("whsec_test", body, stripe.replace("t=1614265330", "t=1614265331"), 1614265400)
+    assert !stripe_signed("whsec_test", body, "", 0) && !stripe_signed("whsec_test", body, "t=,v1=", 0)
+    assert slack_signed("slack", "a=b", "1614265330", "v0=0d312ee166a0e42d5d0c7ca28dd0ad54532ea750e5e6d8bbd09255f98aad6902", 1614265330)
+    assert !slack_signed("slack", "a=c", "1614265330", "v0=0d312ee166a0e42d5d0c7ca28dd0ad54532ea750e5e6d8bbd09255f98aad6902", 1614265330)
+    let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+    let theirs = "v1,VPYgn+wQ2NP1bqG0eC4iCt5m54MvUqC0HQWl6aDniOY="
+    assert sign_webhook(secret, "msg_1", 1614265330, body) == .Some(theirs.clone())
+    assert webhook_signed(secret, "msg_1", "1614265330", body, "v1,AAAA $theirs", 1614265330)
+    assert !webhook_signed(secret, "msg_2", "1614265330", body, theirs, 1614265330)
+    assert !webhook_signed(secret, "msg_1", "1614265330", body, theirs, 1614269999)
+    assert !webhook_signed("whsec_AAAA", "msg_1", "1614265330", body, theirs, 1614265330)
+    assert sign_webhook("not base64!", "a", 1, "") is .None
+}
+
+test "webhook ids are handled once" {
+    let s = SeenIds.new(2)
+    assert s.first_time("a") && s.first_time("b") && !s.first_time("a")
+    assert s.first_time("c") && s.first_time("a")
+    s.forget("a")
+    assert s.first_time("a")
+    for i in 0..1000 { let _ = s.first_time("n$i") }
+    assert s.known.len() <= 2 && s.ring.len() == 2
+}
+
+test "a circuit opens, rests, tries again and closes" {
+    let b = Breaker.new(BreakerRules { window: 10, min_calls: 4, percent: 50, rest: 100, trials: 2 })
+    for i in 0..3 {
+        assert b.allow(i)
+        b.record(false, i)
+    }
+    assert b.state() == Circuit.Closed
+    assert b.allow(3)
+    b.record(true, 3)
+    // Three of four failed.
+    assert b.state() == Circuit.Open
+    assert !b.allow(50) && b.wait(50) == 53
+    assert b.allow(103) && b.allow(103) && !b.allow(103)
+    assert b.state() == Circuit.HalfOpen
+    b.record(true, 104)
+    b.record(false, 104)
+    assert b.state() == Circuit.Open && !b.allow(150)
+    assert b.allow(204)
+    b.record(true, 205)
+    assert b.allow(205)
+    b.record(true, 205)
+    assert b.state() == Circuit.Closed && b.wait(205) == 0
+}
+
+test "old results leave the window" {
+    for size in [1u32, 5, 63, 64] {
+        let b = Breaker.new(BreakerRules { window: size, min_calls: size, percent: 100 })
+        for _ in 0..200 { b.record(true, 0) }
+        for i in 0..size {
+            assert b.state() == Circuit.Closed
+            b.record(false, 0)
+        }
+        assert b.state() == Circuit.Open
+    }
+}
+
+test "a bulkhead has only so many places" {
+    let b = Bulkhead.new(2)
+    assert b.enter() && b.enter() && !b.enter()
+    b.leave()
+    assert b.enter() && b.inside() == 2
+    b.leave(); b.leave(); b.leave()
+    assert b.inside() == 0
+}
+
+test "flags roll out steadily" {
+    let f = Flags.from_json("[{\"name\":\"new-cart\",\"percent\":20,\"on_for\":[\"ada\"],\"off_for\":[\"bob\"]}]")?
+    let on: u64 = 0
+    let kept = true
+    let wide = Flags {}
+    wide.set(Flag { name: "new-cart", percent: 60.0 })
+    for i in 0..10000 {
+        let who = "user$i"
+        if f.is_on("new-cart", who) {
+            on += 1
+            if !wide.is_on("new-cart", who) { kept = false }
+        }
+    }
+    assert on > 1800 && on < 2200 && kept
+    assert f.is_on("new-cart", "ada") && !f.is_on("new-cart", "bob") && !f.is_on("other", "ada")
+    wide.set(Flag { name: "all", percent: 100.0 })
+    wide.set(Flag { name: "none" })
+    for i in 0..1000 { assert wide.is_on("all", "u$i") && !wide.is_on("none", "u$i") }
+    let red: u64 = 0
+    for i in 0..10000 { if Flags.variant("button", "u$i", [("red", 1), ("blue", 3)]) == .Some("red") { red += 1 } }
+    assert red > 2300 && red < 2700
+    assert Flags.variant("button", "u", [("red", 0)]) is .None
+}
+
+test "preferences of a client" {
+    let types: Vec<str> = ["application/json", "text/html"]
+    assert preferred("text/html,application/json;q=0.9", types) == .Some(1)
+    assert preferred("*/*", types) == .Some(0)
+    assert preferred("text/*;q=0.5, */*;q=0.1", types) == .Some(1)
+    assert preferred("image/png", types) is .None
+    assert preferred("application/json;q=0, */*", types) == .Some(1)
+    assert preferred("", types) == .Some(0) && preferred("", []) is .None
+    assert preferred("gzip;q=x", ["gzip"]) is .None && preferred("gzip;q=NaN", ["gzip"]) is .None && preferred("gzip;q=9", ["gzip"]) is .None
+    let codings: Vec<str> = ["zstd", "gzip"]
+    assert preferred("gzip, deflate, br, zstd", codings) == .Some(0)
+    assert preferred("gzip, deflate", codings) == .Some(1)
+}
+
+test "ETags" {
+    let a = etag("hello")
+    assert a.len() == 36 && a.starts_with("W/\"") && a == etag("hello") && a != etag("hellp") && a != etag("")
+    assert etag_matches(a, a) && etag_matches("\"x\", $a", a) && etag_matches("*", a) && etag_matches(a[2..].clone(), a)
+    assert !etag_matches("", a) && !etag_matches("\"x\"", a)
+}
+
+test "messages" {
+    let m = Messages.new("en")
+    m.add("en", "hello", "Hello {name}!")
+    m.add_json("de", "{\"hello\":\"Hallo {name}!\",\"items.one\":\"{n} Ding\",\"items.other\":\"{n} Dinge\"}")?
+    m.add("en", "items.one", "{n} thing")
+    m.add("en", "items.other", "{n} things")
+    m.add("pl", "items.few", "{n} rzeczy")
+    assert m.text("de-CH", "hello", [("name", "Ada")]) == "Hallo Ada!"
+    assert m.text("fr", "hello", [("name", "{name}")]) == "Hello {name}!"
+    assert m.text("de", "missing") == "missing"
+    assert m.text("en", "hello", []) == "Hello {name}!"
+    assert m.count("de", "items", 1) == "1 Ding" && m.count("de", "items", 0) == "0 Dinge"
+    assert m.count("pl", "items", 3) == "3 rzeczy" && m.count("pl", "items", 5) == "5 things"
+    assert m.pick("de-AT,en;q=0.5") == "de" && m.pick("ja") == "en" && m.pick("") == "en"
+    assert fill("a{", []) == "a{" && fill("{}{x}", [("x", "1")]) == "{}1"
+}
+
+test "plural forms" {
+    let cases: Vec<(str, u64, str)> = [
+        ("en", 0, "other"), ("en", 1, "one"), ("fr", 0, "one"), ("fr", 2, "other"), ("ja", 1, "other"),
+        ("ru", 1, "one"), ("ru", 11, "many"), ("ru", 21, "one"), ("ru", 22, "few"), ("ru", 12, "many"), ("ru", 5, "many"),
+        ("pl", 1, "one"), ("pl", 21, "many"), ("pl", 22, "few"), ("cs", 3, "few"), ("cs", 5, "other"),
+        ("ar", 0, "zero"), ("ar", 2, "two"), ("ar", 103, "few"), ("ar", 111, "many"), ("ar", 100, "other"), ("hr", 31, "one"),
+    ]
+    for c in cases { assert plural_form(c.0, c.1) == c.2 }
+}
+
+test "jobs run in order, late ones wait" {
+    let q = JobQueue.new<str>()
+    let _ = q.add("a")?
+    let _ = q.add("later", 50)?
+    let _ = q.add("urgent", 0, 9)?
+    let _ = q.add("b")?
+    let seen: Vec<str> = []
+    while q.claim(10) is .Some(c) {
+        seen.push(c.work.clone())
+        assert q.done(c)
+    }
+    assert seen == ["urgent", "a", "b"]
+    assert q.next_due() == .Some(50) && q.claim(49) is .None && q.claim(50) is .Some(_)
+}
+
+test "a failing job is tried again, then set aside" {
+    let q = JobQueue.new<str>(JobRules { tries: 3, delay: 10, max_delay: 15 })
+    let id = q.add("x")?
+    let now: u64 = 0
+    let waits: Vec<u64> = [10, 15]
+    for w in waits {
+        let .Some(c) = q.claim(now) else { assert false; return }
+        assert c.id == id
+        assert q.fail(c, now, "no")
+        assert q.claim(now + w - 1) is .None
+        now += w
+    }
+    let .Some(c) = q.claim(now) else { assert false; return }
+    assert c.attempt == 3 && q.fail(c, now, "still no") && !q.fail(c, now, "twice")
+    assert q.counts() == JobCounts { waiting: 0, running: 0, failed: 1 }
+    let failed = q.take_failed()
+    assert failed.len() == 1 && failed[0].reason == "still no" && q.counts().failed == 0
+}
+
+test "a job of a worker that went away comes back once" {
+    let q = JobQueue.new<u64>(JobRules { lease: 100 })
+    let _ = q.add(7)?
+    let .Some(first) = q.claim(0) else { assert false; return }
+    assert q.claim(99) is .None
+    let .Some(second) = q.claim(100) else { assert false; return }
+    assert second.id == first.id && second.attempt == 2
+    assert !q.done(first) && q.counts().running == 1
+    assert q.done(second) && q.counts() == JobCounts { waiting: 0, running: 0, failed: 0 }
+}
+
+test "a queue has a limit and jobs can be called off" {
+    let q = JobQueue.new<u64>(JobRules { room: 2 })
+    let a = q.add(1)?
+    let b = q.add(2)?
+    let full = false
+    try { let _ = q.add(3)? } catch { QueueFull {} => { full = true } }
+    assert full && q.cancel(a) && !q.cancel(a)
+    let .Some(c) = q.claim(0) else { assert false; return }
+    assert c.id == b && !q.cancel(b)
+}
+
+test "random work never loses or repeats a job" {
+    let rng = std.rand.seeded(42)
+    let q = JobQueue.new<u64>(JobRules { tries: 8, delay: 3, max_delay: 20, lease: 400 })
+    let done: Map<u64, u64> = Map.new<u64, u64>()
+    let added: u64 = 0
+    let held: Vec<Claim<u64>> = []
+    let now: u64 = 0
+    while done.len() + q.counts().failed < 500 {
+        now += 1
+        if added < 500 && rng.below(3) == 0 {
+            let _ = q.add(added, now + rng.below(10), rng.below(3).to_u8())?
+            added += 1
+        }
+        if q.claim(now) is .Some(c) { held.push(c) }
+        if held.len() > 0 && rng.below(2) == 0 {
+            let c = held.remove(rng.below(held.len()))?
+            match rng.below(4) {
+                0 => { let _ = q.fail(c, now, "x") }
+                1 => ()
+                _ => {
+                    if q.done(c) {
+                        assert !done.contains(c.work)
+                        done.insert(c.work, 0)
+                    }
+                }
+            }
+        }
+        let n = q.counts()
+        assert n.waiting + n.running + n.failed + done.len() == added
+    }
+    assert done.len() > 300
+}
+
+test "readers of a feed go at their own pace" {
+    let f = Feed.new<u64>(3)
+    let a = f.from_now()
+    assert f.next(mut a) == Next.None
+    for i in 0..5u64 { f.publish(i) }
+    assert f.next(mut a) == Next.Missed(2) && f.next(mut a) == Next.Event(2)
+    let b = f.from_now()
+    let c = f.from_oldest()
+    assert f.next(mut b) == Next.None && f.next(mut c) == Next.Event(2)
+    f.publish(5)
+    assert f.next(mut a) == Next.Event(3) && f.next(mut b) == Next.Event(5) && f.next(mut b) == Next.None
+}
+
+test "topics" {
+    let t = Topics {}
+    assert t.join("a", 1) && t.join("a", 2) && t.join("b", 1) && !t.join("a", 1)
+    assert t.members("a").len == 2 && t.members("none").len == 0
+    assert t.leave("a", 2) && !t.leave("a", 2) && t.members("a").len == 1
+    assert t.leave_all(1) == 2 && t.leave_all(1) == 0 && t.count() == 0
+}

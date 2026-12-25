@@ -1,0 +1,276 @@
+/// Finding the route for a path.
+///
+/// - `http.Router`: the router `http` compiles for every app.
+/// - `static map + radix tree`: a hash map for fixed paths and a tree by character
+///   for the rest.
+/// - `segment tree`: one hash map or list of children per path segment.
+/// - `linear`: compare against every pattern in turn, the baseline.
+namespace bench
+
+/// Patterns, and the paths requested from them. Every fourth route has a fixed path, the others
+/// one or two parameters.
+priv struct Site {
+    patterns: Vec<str> = [],
+    paths: Vec<str> = [],
+}
+
+priv fn site(n: u64) -> Site {
+    let s = Site {}
+    for i in 0..n {
+        match i % 4 {
+            0 => {
+                s.patterns.push("/api/v1/area${i}/list")
+                s.paths.push("/api/v1/area${i}/list")
+            }
+            1 => {
+                s.patterns.push("/api/v1/area${i}/{id}")
+                s.paths.push("/api/v1/area${i}/9f8e7d6c5b4a")
+            }
+            2 => {
+                s.patterns.push("/api/v1/area${i}/{id}/items/{item}")
+                s.paths.push("/api/v1/area${i}/42/items/1234567")
+            }
+            _ => {
+                s.patterns.push("/api/v1/area${i}/{id}/settings")
+                s.paths.push("/api/v1/area${i}/42/settings")
+            }
+        }
+    }
+    s
+}
+
+// Linear.
+
+priv fn matches(pattern: str, path: str, mut spans: [http.ParamSpan; 16]) -> Option<u8> {
+    let p: [u8] = pattern
+    let q: [u8] = path
+    let i: u64 = 0
+    let j: u64 = 0
+    let k: u64 = 0
+    while i < p.len() {
+        if p[i] == '{' {
+            let from = j
+            while j < q.len() && q[j] != '/' { j += 1 }
+            if j == from { return .None }
+            spans[k] = http.ParamSpan { off: from.to_u32(), len: (j - from).to_u32() }
+            k += 1
+            while p[i] != '}' { i += 1 }
+            i += 1
+        } else {
+            if j >= q.len() || q[j] != p[i] { return .None }
+            i += 1
+            j += 1
+        }
+    }
+    if j == q.len() { .Some(k.to_u8()) } else { .None }
+}
+
+priv fn linear(patterns: Vec<str>, path: str, mut spans: [http.ParamSpan; 16]) -> u64 {
+    for i in 0..patterns.len() {
+        if matches(patterns[i], path, mut spans) is .Some(_) { return i }
+    }
+    std.u64.MAX
+}
+
+// Segment tree.
+
+priv struct Seg {
+    fixed: Map<str, u32> = Map.new<str, u32>(),
+    param: u32 = 0,
+    route: u32 = std.u32.MAX,
+}
+
+priv struct SegTree { nodes: Vec<Seg> }
+
+priv fn SegTree.build(patterns: Vec<str>) -> SegTree {
+    let t = SegTree { nodes: [Seg {}] }
+    for r in 0..patterns.len() {
+        let at: u64 = 0
+        for part in patterns[r][1..].clone().split("/") {
+            if part.starts_with("{") {
+                if t.nodes[at].param == 0 {
+                    t.nodes.push(Seg {})
+                    t.nodes[at].param = (t.nodes.len() - 1).to_u32()
+                }
+                at = t.nodes[at].param.to_u64()
+            } else {
+                let next = t.nodes[at].fixed.get_cloned(part) ?? 0
+                if next == 0 {
+                    t.nodes.push(Seg {})
+                    next = (t.nodes.len() - 1).to_u32()
+                    t.nodes[at].fixed.insert(part.clone(), next)
+                }
+                at = next.to_u64()
+            }
+        }
+        t.nodes[at].route = r.to_u32()
+    }
+    t
+}
+
+priv fn SegTree.find(t: SegTree, path: str, mut spans: [http.ParamSpan; 16]) -> u64 {
+    let q: [u8] = path
+    let at: u64 = 0
+    let i: u64 = 1
+    let k: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(q, i, q.len(), '/')
+        if t.nodes[at].fixed.get_cloned_str(path[i..end]) is .Some(next) {
+            at = next.to_u64()
+        } else if t.nodes[at].param != 0 && end > i {
+            spans[k] = http.ParamSpan { off: i.to_u32(), len: (end - i).to_u32() }
+            k += 1
+            at = t.nodes[at].param.to_u64()
+        } else {
+            return std.u64.MAX
+        }
+        if end >= q.len() { break }
+        i = end + 1
+    }
+    let r = t.nodes[at].route
+    if r == std.u32.MAX { std.u64.MAX } else { r.to_u64() }
+}
+
+// Static map and a compressed tree by character.
+
+priv struct Radix {
+    text: str,
+    first: Vec<u8> = [],
+    kids: Vec<u32> = [],
+    param: u32 = 0,
+    route: u32 = std.u32.MAX,
+}
+
+priv struct RadixTree {
+    fixed: Map<str, u32> = Map.new<str, u32>(),
+    nodes: Vec<Radix>,
+}
+
+priv fn RadixTree.child(mut t: RadixTree, at: u64, text: str) -> u64 {
+    if text.len() == 0 { return at }
+    let b = text.byte(0)
+    for i in 0..t.nodes[at].first.len() {
+        if t.nodes[at].first[i] != b { continue }
+        let kid = t.nodes[at].kids[i].to_u64()
+        let have = t.nodes[kid].text.clone()
+        let n: u64 = 0
+        while n < have.len() && n < text.len() && have.byte(n) == text.byte(n) { n += 1 }
+        if n < have.len() {
+            // Split the edge: `mid` takes the shared part and the old node keeps the rest.
+            t.nodes.push(Radix { text: have[..n].clone(), first: [have.byte(n)], kids: [kid.to_u32()] })
+            let mid = t.nodes.len() - 1
+            t.nodes[kid].text = have[n..].clone()
+            t.nodes[at].kids[i] = mid.to_u32()
+            kid = mid
+        }
+        return t.child(kid, text[n..].clone())
+    }
+    t.nodes.push(Radix { text: text.clone() })
+    let made = t.nodes.len() - 1
+    t.nodes[at].first.push(b)
+    t.nodes[at].kids.push(made.to_u32())
+    made
+}
+
+priv fn RadixTree.build(patterns: Vec<str>) -> RadixTree {
+    let t = RadixTree { nodes: [Radix { text: "" }] }
+    for r in 0..patterns.len() {
+        let p = patterns[r].clone()
+        if !p.contains("{") {
+            t.fixed.insert(p, r.to_u32())
+            continue
+        }
+        let at: u64 = 0
+        let i: u64 = 0
+        while i < p.len() {
+            if p.byte(i) == '{' {
+                if t.nodes[at].param == 0 {
+                    t.nodes.push(Radix { text: "" })
+                    t.nodes[at].param = (t.nodes.len() - 1).to_u32()
+                }
+                at = t.nodes[at].param.to_u64()
+                while p.byte(i) != '}' { i += 1 }
+                i += 1
+            } else {
+                let from = i
+                while i < p.len() && p.byte(i) != '{' { i += 1 }
+                at = t.child(at, p[from..i].clone())
+            }
+        }
+        t.nodes[at].route = r.to_u32()
+    }
+    t
+}
+
+priv fn RadixTree.find(t: RadixTree, path: str, mut spans: [http.ParamSpan; 16]) -> u64 {
+    if t.fixed.get_cloned_str(path) is .Some(r) { return r.to_u64() }
+    let q: [u8] = path
+    t.walk(0, q, 0, 0, mut spans)
+}
+
+priv fn RadixTree.walk(t: RadixTree, at: u64, q: [u8], from: u64, k: u64, mut spans: [http.ParamSpan; 16]) -> u64 {
+    if from == q.len() {
+        let r = t.nodes[at].route
+        return if r == std.u32.MAX { std.u64.MAX } else { r.to_u64() }
+    }
+    let b = q[from]
+    for i in 0..t.nodes[at].first.len() {
+        if t.nodes[at].first[i] != b { continue }
+        let kid = t.nodes[at].kids[i].to_u64()
+        let edge: [u8] = t.nodes[kid].text
+        if q.len() - from >= edge.len() && std.bytes.eq(q[from..from + edge.len()], edge) {
+            let hit = t.walk(kid, q, from + edge.len(), k, mut spans)
+            if hit != std.u64.MAX { return hit }
+        }
+        break
+    }
+    let p = t.nodes[at].param.to_u64()
+    if p == 0 { return std.u64.MAX }
+    let end = std.bytes.find_byte(q, from, q.len(), '/')
+    if end == from { return std.u64.MAX }
+    spans[k] = http.ParamSpan { off: from.to_u32(), len: (end - from).to_u32() }
+    t.walk(p, q, end, k + 1, mut spans)
+}
+
+priv fn built_in(patterns: Vec<str>) -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    for i in 0..patterns.len() { b.add(.Get, patterns[i], i.to_u32())? }
+    b.compile()?
+}
+
+pub fn routing(mut r: Report) {
+    for n in [10u64, 300u64] {
+        let s = site(n)
+        let group = "routing, $n routes, all paths once"
+        let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+        let a = built_in(s.patterns) ?? return
+        r.time(group, "http.Router") {
+            let sum: u64 = 0
+            for p in s.paths {
+                let hit = a.match_bytes(.Get, p, mut spans)
+                sum += match hit { .Found { index, .. } => index, _ => 1_000_000 }
+            }
+            sum
+        }
+        let b = RadixTree.build(s.patterns)
+        r.time(group, "static map + radix tree") {
+            let sum: u64 = 0
+            for p in s.paths { sum += b.find(p, mut spans) }
+            sum
+        }
+        let c = SegTree.build(s.patterns)
+        r.time(group, "segment tree") {
+            let sum: u64 = 0
+            for p in s.paths { sum += c.find(p, mut spans) }
+            sum
+        }
+        r.time(group, "linear") {
+            let sum: u64 = 0
+            for p in s.paths { sum += linear(s.patterns, p, mut spans) }
+            sum
+        }
+        r.time("routing, start-up, $n routes", "http.Router") { (built_in(s.patterns) ?? return 0).len() }
+        r.time("routing, start-up, $n routes", "static map + radix tree") { RadixTree.build(s.patterns); s.patterns.len() }
+        r.time("routing, start-up, $n routes", "segment tree") { SegTree.build(s.patterns); s.patterns.len() }
+    }
+}

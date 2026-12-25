@@ -1,0 +1,112 @@
+/// Messages in the language of the reader.
+namespace exudate.kit
+
+/// Texts by language and key.
+///
+/// A text holds places such as `{name}`. A message about a number has one text per plural form, with
+/// the form after the key: `items.one`, `items.few`, `items.other`.
+pub struct Messages {
+    /// Language to use when the wanted one has no text.
+    priv fallback: str,
+    priv texts: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>(),
+}
+
+pub fn Messages.new(fallback: str) -> Messages { Messages { fallback: fallback.clone() } }
+
+pub fn Messages.add(mut m: Messages, language: str, key: str, text: str) {
+    let at = m.texts.ensure(language.clone(), Map.new<str, str>())
+    m.texts.with_value_mut(at, |mut t| { t.insert(key.clone(), text.clone()) })
+}
+
+/// Adds a flat JSON object of keys and texts.
+pub fn Messages.add_json(mut m: Messages, language: str, json: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let pull = c.to_pull()?
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(raw) {
+        let key = std.text.from_utf8_lossy(raw)
+        m.add(language, key, pull.decode<str>()?)
+    }
+}
+
+pub fn Messages.languages(m: Messages) -> Vec<str> { m.texts.keys() }
+
+/// The language to answer in, from an `Accept-Language` value.
+pub fn Messages.pick(m: Messages, accept: str) -> str {
+    // The fallback goes first, so that an empty header takes it.
+    let list: Vec<str> = [m.fallback.clone()]
+    for l in m.texts.keys() { if l != m.fallback { list.push(l.clone()) } }
+    match preferred(accept, list) { .Some(i) => list[i].clone(), .None => m.fallback.clone() }
+}
+
+/// The text for `key`: in `language`, else in its main language (`de` for `de-CH`), else in the
+/// fallback, else the key itself.
+pub fn Messages.text(m: Messages, language: str, key: str, args: Vec<(str, str)> = []) -> str {
+    match m.find(language, key) { .Some(t) => fill(t, args), .None => key.clone() }
+}
+
+/// The text for `n` things. The place `{n}` holds the number.
+pub fn Messages.count(m: Messages, language: str, key: str, n: u64, args: Vec<(str, str)> = []) -> str {
+    let all: Vec<(str, str)> = [("n", "$n")]
+    for a in args { all.push(a.clone()) }
+    let form = plural_form(language, n)
+    match m.find(language, "$key.$form") {
+        .Some(t) => fill(t, all),
+        .None => m.text(language, "$key.other", all),
+    }
+}
+
+priv fn Messages.find(m: Messages, language: str, key: str) -> Option<str> {
+    let main = language.split("-")[0].clone()
+    for l in [language.clone(), main, m.fallback.clone()] {
+        if m.texts.get_view_str(l) is .Some(t) {
+            if t.get_cloned_str(key) is .Some(text) { return .Some(text) }
+        }
+    }
+    .None
+}
+
+/// Puts the values in place once. A value that itself looks like a place stays as it is.
+priv fn fill(text: str, args: [(str, str)]) -> str {
+    let out = std.text.with_capacity(text.len() + 16)
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_from(text, "{", at) ?? text.len()
+        out.push(text[at..open])
+        if open == text.len() { break }
+        let close = std.text.find_from(text, "}", open) ?? text.len()
+        if close == text.len() {
+            out.push(text[open..])
+            break
+        }
+        let known = false
+        for a in args {
+            if text[open + 1..close] == a.0 {
+                out.push(a.1)
+                known = true
+                break
+            }
+        }
+        if !known { out.push(text[open..close + 1]) }
+        at = close + 1
+    }
+    out
+}
+
+/// The plural form for a whole number, by the CLDR rules: `one`, `few`, `many` or `other`, and
+/// `zero` and `two` in Arabic. Languages it does not know count like English.
+pub fn plural_form(language: str, n: u64) -> str {
+    let main = std.text.ascii_lower_str(language.split("-")[0])
+    let d = n % 10
+    let h = n % 100
+    match main {
+        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" => "other",
+        "fr" | "pt" | "hi" => if n <= 1 { "one" } else { "other" },
+        "ru" | "uk" | "be" => if d == 1 && h != 11 { "one" } else if d >= 2 && d <= 4 && !(h >= 12 && h <= 14) { "few" } else { "many" },
+        "pl" => if n == 1 { "one" } else if d >= 2 && d <= 4 && !(h >= 12 && h <= 14) { "few" } else { "many" },
+        "cs" | "sk" => if n == 1 { "one" } else if n >= 2 && n <= 4 { "few" } else { "other" },
+        "hr" | "sr" | "bs" => if d == 1 && h != 11 { "one" } else if d >= 2 && d <= 4 && !(h >= 12 && h <= 14) { "few" } else { "other" },
+        "ar" => if n == 0 { "zero" } else if n == 1 { "one" } else if n == 2 { "two" } else if h >= 3 && h <= 10 { "few" } else if h >= 11 { "many" } else { "other" },
+        _ => if n == 1 { "one" } else { "other" },
+    }
+}

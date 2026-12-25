@@ -1,0 +1,118 @@
+/// Protection for calls to something that may be slow or down.
+namespace exudate.kit
+
+@derive(Copy, Eq, Show)
+pub struct BreakerRules {
+    /// How many of the latest calls count, at most 64.
+    pub window: u32 = 20,
+    /// Nothing opens before this many calls.
+    pub min_calls: u32 = 10,
+    /// Share of failed calls, in percent, that opens the circuit.
+    pub percent: u32 = 50,
+    /// How long it stays open, in the unit of your clock.
+    pub rest: u64 = 30_000,
+    /// How many trial calls must succeed to close it again.
+    pub trials: u32 = 1,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Circuit { Closed, Open, HalfOpen }
+
+/// A circuit breaker over the last calls, kept as one bit each.
+///
+/// Ask [[Breaker.allow]] before a call and tell [[Breaker.record]] how it went.
+@derive(Eq, Show)
+pub struct Breaker {
+    priv rules: BreakerRules,
+    priv bits: u64 = 0,
+    priv calls: u32 = 0,
+    priv opened: u64 = 0,
+    priv state: Circuit = .Closed,
+    priv out: u32 = 0,
+    priv good: u32 = 0,
+}
+
+pub fn Breaker.new(rules: BreakerRules = BreakerRules {}) -> Breaker {
+    let r = rules
+    r.window = std.num.clamp(r.window, 1u32, 64u32)
+    r.min_calls = std.num.clamp(r.min_calls, 1u32, r.window)
+    r.percent = std.num.clamp(r.percent, 1u32, 100u32)
+    r.trials = std.num.max(r.trials, 1u32)
+    Breaker { rules: r }
+}
+
+pub fn Breaker.state(b: Breaker) -> Circuit { b.state }
+
+/// Whether a call may go ahead. Every `true` needs a [[Breaker.record]] afterwards.
+pub fn Breaker.allow(mut b: Breaker, now: u64) -> bool {
+    match b.state {
+        .Closed => true,
+        .Open => {
+            if now < b.opened || now - b.opened < b.rules.rest { return false }
+            b.state = .HalfOpen
+            b.out = 1
+            b.good = 0
+            true
+        }
+        .HalfOpen => {
+            if b.out + b.good >= b.rules.trials { return false }
+            b.out += 1
+            true
+        }
+    }
+}
+
+/// How long to wait before asking again, for a `Retry-After`.
+pub fn Breaker.wait(b: Breaker, now: u64) -> u64 {
+    if b.state != Circuit.Open { return 0 }
+    let gone = if now > b.opened { now - b.opened } else { 0 }
+    if gone >= b.rules.rest { 0 } else { b.rules.rest - gone }
+}
+
+pub fn Breaker.record(mut b: Breaker, ok: bool, now: u64) {
+    match b.state {
+        .Open => (),
+        .HalfOpen => {
+            if b.out > 0 { b.out -= 1 }
+            if !ok {
+                b.trip(now)
+            } else {
+                b.good += 1
+                if b.good >= b.rules.trials {
+                    b.state = .Closed
+                    b.bits = 0
+                    b.calls = 0
+                }
+            }
+        }
+        .Closed => {
+            let keep: u64 = if b.rules.window == 64 { std.u64.MAX } else { (1u64 << b.rules.window) - 1 }
+            let old = if b.rules.window == 64 { b.bits & 0x7fff_ffff_ffff_ffff } else { b.bits }
+            b.bits = ((old << 1) | (if ok { 0u64 } else { 1u64 })) & keep
+            if b.calls < b.rules.window { b.calls += 1 }
+            if b.calls >= b.rules.min_calls && b.bits.popcount().to_u32() * 100 >= b.rules.percent * b.calls { b.trip(now) }
+        }
+    }
+}
+
+priv fn Breaker.trip(mut b: Breaker, now: u64) {
+    b.state = .Open
+    b.opened = now
+}
+
+/// Limits how many calls run at once, so that one slow service cannot take every worker.
+@derive(Eq, Show)
+pub struct Bulkhead { priv room: u64, priv inside: u64 = 0 }
+
+pub fn Bulkhead.new(room: u64) -> Bulkhead { Bulkhead { room } }
+
+/// Takes a place, or returns `false` when all are taken. Give it back with [[Bulkhead.leave]].
+pub fn Bulkhead.enter(mut b: Bulkhead) -> bool {
+    if b.inside >= b.room { return false }
+    b.inside += 1
+    true
+}
+
+pub fn Bulkhead.leave(mut b: Bulkhead) { if b.inside > 0 { b.inside -= 1 } }
+
+pub fn Bulkhead.inside(b: Bulkhead) -> u64 { b.inside }

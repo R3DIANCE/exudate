@@ -1,0 +1,94 @@
+/// Everything done to a reply on its way out, and ids.
+namespace bench
+
+priv fn page(n: u64) -> str {
+    let rows: Vec<Outer> = []
+    for i in 0..n { rows.push(Outer { id: i * 7919, name: "Person ${i * 31 % 977}", email: "p${i * 17 % 991}@example.com", age: (i * 13 % 80).to_u32() }) }
+    std.json.encode(rows)
+}
+
+priv fn tags(mut r: Report) {
+    let sizes: Vec<u64> = [15, 1100]
+    for s in 0..sizes.len() {
+        let body = page(sizes[s])
+        let g = "ETag of ${body.len()} bytes"
+        r.time(g, "xxh64", { => std.hash.xxh64(body, 0) & 0 })
+        r.time(g, "wyhash", { => std.hash.wyhash(body, 0) & 0 })
+        r.time(g, "crc32c", { => std.hash.crc32c(body).to_u64() & 0 })
+        r.time(g, "blake3", { => std.hash.blake3(body)[0].to_u64() & 0 })
+        r.time(g, "sha256", { => std.crypto.sha256(body)[0].to_u64() & 0 })
+    }
+}
+
+priv fn squeeze(mut r: Report) {
+    let sizes: Vec<u64> = [15, 1100]
+    for s in 0..sizes.len() {
+        let body = page(sizes[s])
+        let g = "compress ${body.len()} bytes"
+        r.time(g, "gzip 1", { => std.compress.gzip.compress_level(body, 1).len() })
+        r.time(g, "gzip 4", { => std.compress.gzip.compress_level(body, 4).len() })
+        r.time(g, "gzip 6", { => std.compress.gzip.compress_level(body, 6).len() })
+        r.time(g, "zstd", { => std.compress.zstd.compress(body).len() })
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let out: Vec<u8> = []
+        r.time(g, "gzip 4, buffers kept", { =>
+            out.clear()
+            let _ = std.compress.gzip.compress_level_with_scratch_into(body, 4, mut scratch, mut out)
+            out.len()
+        })
+    }
+}
+
+priv fn ids(mut r: Report) needs { std.sys.Random, std.sys.Clock } {
+    let g = "request id"
+    r.time(g, "UUID v4", { => try { std.Uuid.v4()?.text().len() } catch { _ => 0 } })
+    r.time(g, "UUID v7", { => try { std.Uuid.v7()?.text().len() } catch { _ => 0 } })
+    let q = std.uuid.Sequence {}
+    r.time(g, "UUID v7, std.uuid.Sequence", { => try { q.next()?.text().len() } catch { _ => 0 } })
+    let n: u64 = 0
+    r.time(g, "UUID v7, clock and mixed counter", { =>
+        n += 1
+        let ms = (std.time.wall_ns() / 1_000_000).to_u64()
+        std.Uuid.v7_from(ms, n & 0xfff, std.hash.mix64(n) & std.uuid.LOW_BITS).text().len()
+    })
+}
+
+priv fn headers(mut r: Report) {
+    let g = "eight security headers"
+    let names: Vec<(str, str)> = [
+        ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
+        ("Cross-Origin-Opener-Policy", "same-origin"), ("Cross-Origin-Resource-Policy", "same-origin"),
+        ("X-DNS-Prefetch-Control", "off"), ("X-Permitted-Cross-Domain-Policies", "none"), ("Origin-Agent-Cluster", "?1"),
+    ]
+    let block = ""
+    for i in 0..names.len() {
+        block.push("${names[i].0}: ${names[i].1}\r\n")
+    }
+    r.time(g, "one added after the other", { =>
+        let res = http.Response.text(200, "ok")
+        for i in 0..names.len() { res = res.with_added_header(names[i].0, names[i].1) }
+        res.headers.len()
+    })
+    r.time(g, "one prepared block", { =>
+        let res = http.Response.text(200, "ok")
+        res.headers.push(block)
+        res.headers.len()
+    })
+}
+
+priv fn escape_by_replace(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn escaping(mut r: Report) {
+    let plain = "The quick brown fox jumps over the lazy dog. ".repeat(20)
+    let marked = "Tom & <b>Jerry</b> said \"hi\" to 'them'. ".repeat(20)
+    let mixed = "Tom & Jerry ran all the way home, then said nothing about it to anyone. ".repeat(12)
+    let cases: Vec<(str, str)> = [("escape HTML, one in 72 bytes", mixed), ("escape HTML, nothing to escape", plain), ("escape HTML, much to escape", marked)]
+    for i in 0..cases.len() {
+        let g = cases[i].0.clone()
+        let text = cases[i].1.clone()
+        r.time(g, "replace, five passes", { => escape_by_replace(text).len() })
+        r.time(g, "html package, one pass", { => html.escape_attr(text).len() })
+    }
+}

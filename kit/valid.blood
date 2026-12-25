@@ -1,0 +1,335 @@
+/// `Valid`: rules written on the fields of a type, checked by code made for that type.
+namespace exudate.kit
+
+/// One rule that did not hold. `path` leads to the value: `lines.2.sku`.
+@derive(Eq, Show, std.Json)
+pub struct Issue {
+    pub path: str,
+    pub message: str,
+}
+
+/// The rules of one field. Lengths count bytes of text and items of a list.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    pub min: i64 = std.i64.MIN,
+    pub max: i64 = std.i64.MAX,
+    pub format: Format = .Any,
+}
+
+/// What a text has to look like.
+@derive(Copy, Eq, Show, std.Variants)
+pub enum Format {
+    Any,
+    /// Something other than spaces.
+    NotBlank,
+    /// One `@`, a local part, and a dotted domain.
+    Email,
+    /// `http://` or `https://` with a host.
+    Url,
+    Uuid,
+    /// Lower case letters, digits and single dashes.
+    Slug,
+    /// ASCII digits.
+    Digits,
+    /// ASCII letters and digits.
+    Alphanumeric,
+    /// `YYYY-MM-DD`, a day that exists.
+    Date,
+    /// An RFC 3339 time.
+    DateTime,
+}
+
+/// Attributes of `@exudate.kit.Valid(..)` on a field.
+pub struct Valid.Attrs {
+    /// Smallest value, or least bytes or items.
+    pub min: i64 = 0,
+    /// Largest value, or most bytes or items.
+    pub max: i64 = 0,
+    pub format: Format = .Any,
+}
+
+/// A value that can be checked against rules.
+///
+/// Derive it on a struct. Every field is checked, and so are the fields of the structs, lists and
+/// optional values inside it:
+///
+///     @derive(std.Json, exudate.kit.Valid)
+///     struct SignUp {
+///         @exudate.kit.Valid(format: .Email, max: 200)
+///         email: str,
+///         @exudate.kit.Valid(min: 12, max: 200)
+///         password: str,
+///         @exudate.kit.Valid(max: 5)
+///         tags: Vec<str>,
+///     }
+///
+/// Then call [[issues]]. A value that breaks no rule costs no allocation.
+@deriver(derive_valid, attrs: Valid.Attrs, uses: [exudate.kit.internal.check_field])
+pub trait Valid {
+    /// Appends an issue for each rule `value` breaks, with a path that starts at `value`.
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>)
+}
+
+/// Every rule `value` breaks, in the order of its fields.
+pub fn issues<T: Valid>(value: T) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    Valid.check(value, Rules {}, mut out)
+    out
+}
+
+/// A value that breaks rules, as an error.
+@derive(Eq, Show)
+pub struct Invalid { pub issues: Vec<Issue> }
+
+/// Fails with every broken rule at once.
+pub fn require_valid<T: Valid>(value: T) fails { Invalid } {
+    let found = issues(value)
+    if found.len() > 0 { fail Invalid { issues: found } }
+}
+
+/// Checks one field and puts its name in front of the paths of what it found.
+pub fn exudate.kit.internal.check_field<T: Valid>(value: T, min: u64, max: u64, format: u64, name: str, mut out: Vec<Issue>) {
+    let from = out.len()
+    let format = std.Variants.at<Format>(format) ?? .Any
+    Valid.check(value, Rules { min: unshifted(min), max: unshifted(max), format }, mut out)
+    under(mut out, from, name)
+}
+
+/// Generated code can only write unsigned literals, so limits travel moved up by 2^63.
+priv const HALF: u64 = 0x8000_0000_0000_0000
+priv fn shifted(v: i64) -> u64 { if v >= 0 { v.to_u64() + HALF } else { (v + std.i64.MAX + 1).to_u64() } }
+priv fn unshifted(v: u64) -> i64 { if v >= HALF { (v - HALF).to_i64() } else { v.to_i64() - std.i64.MAX - 1 } }
+
+priv fn under(mut out: Vec<Issue>, from: u64, name: str) {
+    for i in from..out.len() {
+        let p = std.mem.take(mut out[i].path)
+        out[i].path = if p.len() == 0 { name.clone() } else { "$name.$p" }
+    }
+}
+
+priv fn note(mut out: Vec<Issue>, move message: str) {
+    out.push(Issue { path: "", message })
+}
+
+priv fn length(n: u64, rules: Rules, what: str, mut out: Vec<Issue>) {
+    if rules.min > 0 && n < rules.min.to_u64() { note(mut out, "needs at least ${rules.min} $what") }
+    if rules.max < 0 || n > rules.max.to_u64() { note(mut out, "has more than ${std.num.max(rules.max, 0i64)} $what") }
+}
+
+impl Valid for str {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
+        length(value.len(), rules, "bytes", mut out)
+        if !rules.format.fits(value) { note(mut out, rules.format.complaint()) }
+    }
+}
+impl Valid for bool {
+    fn check(_value: Self, _rules: Rules, mut _out: Vec<Issue>) {}
+}
+impl Valid for i64 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) { whole(value, rules, mut out) }
+}
+impl Valid for i32 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) { whole(value.to_i64(), rules, mut out) }
+}
+impl Valid for u64 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
+        if value > std.i64.MAX.to_u64() {
+            if rules.max != std.i64.MAX { note(mut out, "must be at most ${rules.max}") }
+        } else {
+            whole(value.to_i64(), rules, mut out)
+        }
+    }
+}
+impl Valid for u32 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) { whole(value.to_i64(), rules, mut out) }
+}
+impl Valid for u16 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) { whole(value.to_i64(), rules, mut out) }
+}
+impl Valid for u8 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) { whole(value.to_i64(), rules, mut out) }
+}
+impl Valid for f64 {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
+        if value != value { note(mut out, "must be a number") }
+        if rules.min != std.i64.MIN && value < rules.min.to_f64() { note(mut out, "must be at least ${rules.min}") }
+        if rules.max != std.i64.MAX && value > rules.max.to_f64() { note(mut out, "must be at most ${rules.max}") }
+    }
+}
+/// The rules apply to the value inside; a missing one breaks none.
+impl<T: Valid> Valid for Option<T> {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
+        if value is .Some(inner) { Valid.check(inner, rules, mut out) }
+    }
+}
+/// `min` and `max` limit the number of items. A format applies to each item.
+impl<T: Valid> Valid for Vec<T> {
+    fn check(value: Self, rules: Rules, mut out: Vec<Issue>) {
+        length(value.len(), rules, "items", mut out)
+        for i in 0..value.len() {
+            let from = out.len()
+            Valid.check(value[i], Rules { format: rules.format }, mut out)
+            if out.len() > from { under(mut out, from, "$i") }
+        }
+    }
+}
+
+priv fn whole(value: i64, rules: Rules, mut out: Vec<Issue>) {
+    if value < rules.min { note(mut out, "must be at least ${rules.min}") }
+    if value > rules.max { note(mut out, "must be at most ${rules.max}") }
+}
+
+/// Whether `text` has this format.
+pub fn Format.fits(f: Format, text: str) -> bool {
+    match f {
+        .Any => true,
+        .NotBlank => text.trim_view().len > 0,
+        .Email => is_email(text),
+        .Url => is_url(text),
+        .Uuid => text.len() == 36 && (try std.Uuid.parse(text)).is_ok(),
+        .Slug => is_slug(text),
+        .Digits => text.len() > 0 && every(text, |b| b >= '0' && b <= '9'),
+        .Alphanumeric => text.len() > 0 && every(text, |b| std.text.is_ascii_alnum(b)),
+        .Date => text.len() == 10 && (try std.time.parse_date(text)).is_ok(),
+        .DateTime => (try std.time.parse_rfc3339(text)).is_ok(),
+    }
+}
+
+priv fn Format.complaint(f: Format) -> str {
+    match f {
+        .Any => "",
+        .NotBlank => "must not be blank",
+        .Email => "must be an email address",
+        .Url => "must be an http or https URL",
+        .Uuid => "must be a UUID",
+        .Slug => "must be lower case letters, digits and single dashes",
+        .Digits => "must be digits",
+        .Alphanumeric => "must be letters and digits",
+        .Date => "must be a date such as 2026-01-31",
+        .DateTime => "must be a time such as 2026-01-31T09:30:00Z",
+    }
+}
+
+priv fn every(text: str, ok: |u8| -> bool) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if !ok(b) { return false } }
+    true
+}
+
+priv fn is_slug(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len == 0 || bytes[0] == '-' || bytes[bytes.len - 1] == '-' { return false }
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == '-' {
+            if bytes[i - 1] == '-' { return false }
+        } else if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Dotted labels of letters, digits and inner dashes, at most 253 bytes.
+priv fn is_host(h: [u8]) -> bool {
+    if h.len == 0 || h.len > 253 { return false }
+    let start: u64 = 0
+    for i in 0..h.len + 1 {
+        if i == h.len || h[i] == '.' {
+            if i == start || i - start > 63 || h[start] == '-' || h[i - 1] == '-' { return false }
+            start = i + 1
+        } else if !(std.text.is_ascii_alnum(h[i]) || h[i] == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_email(text: str) -> bool {
+    let b: [u8] = text
+    if b.len > 254 { return false }
+    let at = std.bytes.find_byte(b, 0, b.len, '@')
+    if at == 0 || at > 64 || at >= b.len || b[0] == '.' || b[at - 1] == '.' { return false }
+    for i in 0..at {
+        let c = b[i]
+        let ok = std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-' || c == '\''
+        if !ok || (c == '.' && b[i + 1] == '.') { return false }
+    }
+    let host = b[at + 1..]
+    is_host(host) && std.bytes.find_byte(host, 0, host.len, '.') < host.len
+}
+
+priv fn is_url(text: str) -> bool {
+    let b: [u8] = text
+    let from: u64 = if text.starts_with("https://") { 8 } else if text.starts_with("http://") { 7 } else { return false }
+    for i in from..b.len { if b[i] <= ' ' || b[i] >= 127 || b[i] == '\\' { return false } }
+    let end = from
+    while end < b.len && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1 }
+    let host_end = end
+    let colon = std.bytes.find_byte(b, from, end, ':')
+    if colon < end {
+        if colon + 1 == end || end - colon > 6 { return false }
+        for i in colon + 1..end { if b[i] < '0' || b[i] > '9' { return false } }
+        host_end = colon
+    }
+    is_host(b[from..host_end])
+}
+
+/// Where [[Format]] lists `name`. The deriver runs before the derived traits of `Format` exist.
+priv fn place_of(name: str) -> u64 {
+    match name {
+        "NotBlank" => 1,
+        "Email" => 2,
+        "Url" => 3,
+        "Uuid" => 4,
+        "Slug" => 5,
+        "Digits" => 6,
+        "Alphanumeric" => 7,
+        "Date" => 8,
+        "DateTime" => 9,
+        _ => 0,
+    }
+}
+
+/// Writes `impl Valid` for a struct: one call per field, with the rules of its attribute.
+@budget(max_steps: 2000000)
+pub fn derive_valid(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    match std.meta.def_info(s, s.target).shape {
+        .Struct { .. } => (),
+        _ => fail std.meta.Refused { field: "", reason: "exudate.kit.Valid is derived on a struct" },
+    }
+    let check = std.meta.declared_use(s, "exudate.kit.internal.check_field")?
+    let b = std.meta.builder(s)
+    let calls: Vec<std.meta.Expr> = []
+    for f in s.fields() {
+        let has_min = std.meta.has_attr(f.attrs, "min")?
+        let has_max = std.meta.has_attr(f.attrs, "max")?
+        let min = if has_min { std.meta.attr_int(f.attrs, "min", 0)? } else { std.i64.MIN }
+        let max = if has_max { std.meta.attr_int(f.attrs, "max", 0)? } else { std.i64.MAX }
+        if min > max { fail std.meta.Refused { field: f.name.clone(), reason: "min is larger than max" } }
+        let format: u64 = 0
+        if std.meta.attr_variant(f.attrs, "format")? is .Some(name) {
+            format = place_of(name)
+            if format == 0 { fail std.meta.Refused { field: f.name.clone(), reason: "no format named $name" } }
+        }
+        if !std.meta.has_impl(s, f.ty) {
+            if f.attrs.len() > 0 {
+                fail std.meta.Refused { field: f.name.clone(), reason: "its type has no rules: derive exudate.kit.Valid on it" }
+            }
+            continue
+        }
+        let me = std.meta.param(mut b, 0)
+        let value = std.meta.field_expr(mut b, me, f.name)
+        let lo = std.meta.u64_lit(mut b, shifted(min))
+        let hi = std.meta.u64_lit(mut b, shifted(max))
+        let kind = std.meta.u64_lit(mut b, format)
+        let name = std.meta.str_lit(mut b, f.name)
+        let out = std.meta.param(mut b, 2)
+        calls.push(std.meta.fn_call(mut b, check, [
+            std.meta.read_arg(value), std.meta.read_arg(lo), std.meta.read_arg(hi),
+            std.meta.read_arg(kind), std.meta.read_arg(name), std.meta.inout_arg(out),
+        ]))
+    }
+    let body = std.meta.block_stmts(mut b, calls)
+    std.meta.emit(b, [std.meta.ImplFn { name: "check", overflow: .Default, body }])
+}

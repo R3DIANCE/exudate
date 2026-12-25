@@ -1,0 +1,107 @@
+/// Signatures of webhooks, incoming and outgoing.
+///
+/// Check the raw body, before anything decodes it.
+namespace exudate.kit
+
+/// Compares without telling how far it got.
+priv fn tag_ok(secret: [u8], parts: [str], tag: [u8]) -> bool {
+    if tag.len != 32 { return false }
+    let m = std.crypto.HmacSha256.new(secret)
+    for p in parts { m.update(p) }
+    std.crypto.ct_eq(m.finish(), tag)
+}
+
+priv fn hex_ok(secret: [u8], parts: [str], hex: str) -> bool {
+    if hex.len() != 64 { return false }
+    let tag = std.enc.hex_decode_vec(hex) catch { _ => return false }
+    tag_ok(secret, parts, tag)
+}
+
+priv fn fresh(at: str, now: u64, leeway: u64) -> bool {
+    let t = std.num.parse_u64(at) catch { _ => return false }
+    if t > now { t - now <= leeway } else { now - t <= leeway }
+}
+
+/// GitHub: `X-Hub-Signature-256`.
+pub fn github_signed(secret: str, body: str, signature: str) -> bool {
+    signature.starts_with("sha256=") && hex_ok(secret, [body.clone()], signature[7..].clone())
+}
+
+/// Stripe: `Stripe-Signature`, no more than `leeway` seconds from `now`.
+pub fn stripe_signed(secret: str, body: str, signature: str, now: u64, leeway: u64 = 300) -> bool {
+    let at = ""
+    let ok = false
+    for part in signature.split(",") { if part.starts_with("t=") { at = part[2..].clone() } }
+    if !fresh(at, now, leeway) { return false }
+    for part in signature.split(",") {
+        if part.starts_with("v1=") && hex_ok(secret, [at.clone(), ".", body.clone()], part[3..].clone()) { ok = true }
+    }
+    ok
+}
+
+/// Slack: `X-Slack-Request-Timestamp` and `X-Slack-Signature`.
+pub fn slack_signed(secret: str, body: str, timestamp: str, signature: str, now: u64, leeway: u64 = 300) -> bool {
+    fresh(timestamp, now, leeway) && signature.starts_with("v0=")
+        && hex_ok(secret, ["v0:", timestamp.clone(), ":", body.clone()], signature[3..].clone())
+}
+
+priv fn standard_key(secret: str) -> Option<Vec<u8>> {
+    let text = if secret.starts_with("whsec_") { secret[6..].clone() } else { secret.clone() }
+    let key = std.enc.base64_decode_vec(text, .Standard) catch { _ => return .None }
+    if key.len() < 24 { .None } else { .Some(key) }
+}
+
+/// Standard Webhooks, as sent by Svix, Resend, Clerk and others: the headers `webhook-id`,
+/// `webhook-timestamp` and `webhook-signature`. Remember the ids you handled, a sender repeats
+/// deliveries.
+pub fn webhook_signed(secret: str, id: str, timestamp: str, body: str, signature: str, now: u64, leeway: u64 = 300) -> bool {
+    let .Some(key) = standard_key(secret) else { return false }
+    if !fresh(timestamp, now, leeway) { return false }
+    let ok = false
+    for one in signature.split(" ") {
+        if !one.starts_with("v1,") { continue }
+        let tag = std.enc.base64_decode_vec(one[3..].clone(), .Standard) catch { _ => continue }
+        if tag_ok(key, [id.clone(), ".", timestamp.clone(), ".", body.clone()], tag) { ok = true }
+    }
+    ok
+}
+
+/// The `webhook-signature` for a webhook you send, or `None` when the secret is not at least 24
+/// bytes in base64, with or without `whsec_` in front.
+pub fn sign_webhook(secret: str, id: str, timestamp: u64, body: str) -> Option<str> {
+    let .Some(key) = standard_key(secret) else { return .None }
+    let m = std.crypto.HmacSha256.new(key)
+    m.update("$id.$timestamp.")
+    m.update(body)
+    .Some("v1,${std.enc.base64_str(m.finish(), .Standard)}")
+}
+
+/// Ids seen before, up to `room` of them. The oldest one makes way.
+pub struct SeenIds {
+    priv known: Map<str, u64> = Map.new<str, u64>(),
+    priv ring: Vec<str> = [],
+    priv at: u64 = 0,
+    priv room: u64,
+}
+
+pub fn SeenIds.new(room: u64) -> SeenIds { SeenIds { room: std.num.max(room, 1u64) } }
+
+/// Remembers `id`. Returns `false` when it was known already.
+pub fn SeenIds.first_time(mut s: SeenIds, id: str) -> bool {
+    if s.known.contains_str(id) { return false }
+    if s.ring.len() < s.room {
+        s.ring.push(id.clone())
+    } else {
+        let _ = s.known.remove(s.ring[s.at])
+        s.ring[s.at] = id.clone()
+        s.at = (s.at + 1) % s.room
+    }
+    s.known.insert(id.clone(), 0u64)
+    true
+}
+
+/// Lets an id through again, for example after handling it failed.
+pub fn SeenIds.forget(mut s: SeenIds, id: str) {
+    for i in 0..s.ring.len() { if s.ring[i] == id { s.ring[i] = "" } }
+    let _ = s.known.remove(id.clone())
+}
