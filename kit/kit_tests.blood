@@ -118,6 +118,7 @@ test "webhook signatures of others" {
     assert !stripe_signed("whsec_test", body, "", 0) && !stripe_signed("whsec_test", body, "t=,v1=", 0)
     assert slack_signed("slack", "a=b", "1614265330", "v0=0d312ee166a0e42d5d0c7ca28dd0ad54532ea750e5e6d8bbd09255f98aad6902", 1614265330)
     assert !slack_signed("slack", "a=c", "1614265330", "v0=0d312ee166a0e42d5d0c7ca28dd0ad54532ea750e5e6d8bbd09255f98aad6902", 1614265330)
+    // Not a secret: the published example key from the Standard Webhooks test vectors.
     let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
     let theirs = "v1,VPYgn+wQ2NP1bqG0eC4iCt5m54MvUqC0HQWl6aDniOY="
     assert sign_webhook(secret, "msg_1", 1614265330, body) == .Some(theirs.clone())

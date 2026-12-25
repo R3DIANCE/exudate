@@ -4,6 +4,7 @@ The formulas are those of site/content/docs/scoring/composite-score.md and scrip
 in github.com/http-arena/HttpArena, at the commit in `pins.env`.
 
     python score.py published PATH_TO_HTTPARENA [HOW_MANY]
+    python score.py local PATH_TO_HTTPARENA FOLDER_WITH_THE_RUN   # tables in Markdown
 """
 import json, math, pathlib, re, sys
 
@@ -103,6 +104,125 @@ def published(arena):
     return results, done, kind
 
 
+LOCAL_SCALE = 1 / 32
+MERGED = ("rps", "cpu_per_req_us", "connections_reached", "connections_open", "avg_latency", "p50_latency", "p99_latency", "memory", "bandwidth")
+
+
+def middle(values):
+    s = sorted(values)
+    return s[len(s) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) / 2
+
+
+def number(name, v):
+    return micros(v) if "latency" in name else bytes_of(v) if isinstance(v, str) else v
+
+
+def median_row(rows):
+    """The median of every field over the rounds."""
+    out = dict(rows[0])
+    for f in MERGED:
+        got = [number(f, r[f]) for r in rows if r.get(f) not in (None, "")]
+        if got: out[f] = middle(got) if f not in ("memory", "bandwidth") else f"{middle(got):.0f}"
+    return out
+
+
+def predict(x, known):
+    """The published score for a local score `x`: a straight line through the (local, published) pairs."""
+    n = len(known); mx = sum(a for a, _ in known) / n; my = sum(b for _, b in known) / n
+    slope = sum((a - mx) * (b - my) for a, b in known) / sum((a - mx) ** 2 for a, _ in known)
+    return my + slope * (x - mx)
+
+
+def ranks_of(values):
+    order = sorted(values, key=lambda k: -values[k])
+    return {k: i for i, k in enumerate(order, 1)}
+
+
+def local(arena, folder):
+    files = [json.loads(f.read_text("utf8")) for f in sorted(pathlib.Path(folder).rglob("*.json"))]
+    runs = {f["profile"]: f for f in files}
+    official, done, _ = published(arena)
+    table = board(official, done)
+    place = {k: i for i, k in enumerate(table, 1)}
+    names = list(files[0]["rows"])
+    results = {n: {} for n in names}
+    for r in runs.values():
+        for n, rounds in r["rows"].items():
+            for key in {k for x in rounds for k in x}:
+                results[n][key] = median_row([x[key] for x in rounds if key in x])
+    arena = pathlib.Path(arena)
+    for n in names:
+        meta = (pathlib.Path(__file__).parent / "entry" if n.startswith("exudate@") else arena / "frameworks" / n) / "meta.json"
+        if meta.exists(): done[n] = json.loads(meta.read_text("utf8")).get("completeness")
+    ranks = board(results, done, LOCAL_SCALE)
+    profiles = [p for p in WEIGHTS if p in runs]
+    short = lambda n: "**exudate**" if n.startswith("exudate@") else n
+    say = lambda *c: print("| " + " | ".join(str(x) for x in c) + " |")
+    print("### Ranking\n")
+    say("Place", "Entry", "Score", *profiles, "Published place"); say(*["---"] * (len(profiles) + 4))
+    for i, (n, v) in enumerate(ranks.items(), 1):
+        say(i, short(n), f"{v['score']:.0f}", *(f"{v['points'][p]:.0f}" if p in v["points"] else "-" for p in profiles), place.get(n, "-"))
+    print("\n### Measured, median of the rounds (lowest to highest)\n")
+    for p in profiles:
+        r = runs[p]; fixed = p in FULL_RATE
+        print(f"**{p}**, {r['cpu']}, server on threads {r['server']}, load on {r['load']}{'' if r['whole_cores'] else ' (not whole cores)'}\n")
+        say("Entry", "Connections", "Requests/s", "CPU", "us CPU/request", "p99", "Memory MiB", "Not 2xx", "Rounds"); say(*["---"] * 9)
+        order = sorted(names, key=lambda n: -ranks[n]["points"].get(p, -1))
+        for n in order:
+            for key in sorted({k for x in r["rows"][n] for k in x}, key=lambda k: int(k.rsplit("-", 1)[1])):
+                rows = [x[key] for x in r["rows"][n] if key in x]
+                low, high = min(x["rps"] for x in rows), max(x["rps"] for x in rows)
+                m = results[n][key]
+                per = [x["cpu_per_req_us"] for x in rows if x.get("cpu_per_req_us")]
+                cost = f"{middle(per):.1f} ({min(per):.1f} to {max(per):.1f})" if per else "-"
+                p99 = [micros(x["p99_latency"]) for x in rows if x.get("p99_latency")]
+                bad = sum(x.get(s, 0) for x in rows for s in ("status_3xx", "status_4xx", "status_5xx"))
+                load = middle([float(str(x["cpu"]).rstrip("%")) for x in rows])
+                conns = key.rsplit("-", 1)[1]
+                if p == "connections-1m": conns = f"{m.get('connections_reached') or m.get('connections_open') or 0:.0f} of {conns}"
+                say(short(n), conns, f"{m['rps']:,.0f} ({low:,} to {high:,})", f"{load:.0f}%", cost,
+                    f"{middle(p99):,.0f} us ({min(p99):,.0f} to {max(p99):,.0f})" if p99 else "-", f"{(bytes_of(m['memory']) if isinstance(m['memory'], str) else m['memory']) / 2**20:.0f}", bad, len(rows))
+        print()
+    known = [n for n in ranks if n in place]
+    here = ranks_of({n: ranks[n]["score"] for n in known}); there = ranks_of({n: table[n]["score"] for n in known})
+    n = len(known)
+    print("### Compared with the published ranking\n")
+    print(f"Rank correlation (Spearman) over {n} published entries: {1 - 6 * sum((here[k] - there[k]) ** 2 for k in known) / (n * (n * n - 1)):.2f}")
+    at = lambda score: 1 + sum(v["score"] > score for v in table.values())
+    whole = lambda k, others: predict(ranks[k]["score"], [(ranks[o]["score"], table[o]["score"]) for o in others])
+
+    def by_profile(k, others):
+        """A line per profile, then the published formula. A profile an entry does not serve gives 0."""
+        total = 0
+        for p, x in ranks[k]["points"].items():
+            pairs = [(ranks[o]["points"][p], table[o]["points"][p]) for o in others if p in ranks[o]["points"] and p in table[o]["points"]]
+            if len(pairs) > 2: total += WEIGHTS[p] * max(0, min(1000, predict(x, pairs)))
+        c = done.get(k)
+        return total * (1 - .025 * sum(not c.get(a) for a in AXES) if c else 1)
+
+    for title, way in (("one line for the whole score", whole), ("one line per profile", by_profile)):
+        print(f"\n#### Estimate, {title}\n")
+        errors, places = [], []
+        say("Left out", "Predicted score", "Predicted place", "Published score", "Published place"); say(*["---"] * 5)
+        for k in known:
+            guess = way(k, [o for o in known if o != k])
+            errors.append(abs(guess - table[k]["score"])); places.append(abs(at(guess) - place[k]))
+            say(k, f"{guess:.0f}", at(guess), f"{table[k]['score']:.0f}", place[k])
+        usual, worst = middle(errors), max(errors)
+        print(f"\nError when left out: score median {usual:.0f}, largest {worst:.0f}; places median {middle(places):.0f}, largest {max(places)}\n")
+        for k in ranks:
+            if k in place: continue
+            guess = way(k, known)
+            print(f"- {k.split('@')[0]}: {guess:.0f}, place {at(guess)} of {len(table) + 1}; median error {at(guess + usual)} to {at(guess - usual)}, largest {at(guess + worst)} to {at(guess - worst)}")
+    print()
+    print("### Not measured\n")
+    for r in runs.values():
+        off = [k for k, why in r["missing"].items() if "does not subscribe" in why]
+        if off: print(f"- {r['profile']}, which these entries do not serve: {', '.join(k.split('@')[0] for k in off)}")
+        for k, why in r["missing"].items():
+            if k not in off: print(f"- {r['profile']}, {k} failed: {why[-300:]!r}")
+
+
 if __name__ == "__main__" and sys.argv[1:2] == ["published"]:
     results, done, kind = published(sys.argv[2])
     ranks = board(results, done)
@@ -110,3 +230,4 @@ if __name__ == "__main__" and sys.argv[1:2] == ["published"]:
         if i <= int(sys.argv[3] if len(sys.argv) > 3 else 40):
             print(f"{i:3} {k:28} {kind[k] or '':9} {v['score']:6.0f}  " + " ".join(f"{p}={x:.0f}" for p, x in v["points"].items()))
     print(len(ranks), "entries")
+if __name__ == "__main__" and sys.argv[1:2] == ["local"]: local(*sys.argv[2:4])
