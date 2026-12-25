@@ -3,7 +3,7 @@
 The parts of [exudate](https://github.com/R3DIANCE/exudate) that need no server and no access to the computer: input rules on your types, signed and encrypted values, tokens, passwords, API keys, webhooks, uploads, caches, limits, job queues, events, translations and feature flags.
 
 ```sh
-blood pkg add github:R3DIANCE/exudate@v0.1.1 --path kit --name exudate.kit
+blood pkg add github:R3DIANCE/exudate@v0.2.0 --path kit --name exudate.kit
 ```
 
 ```blood

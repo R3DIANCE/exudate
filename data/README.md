@@ -40,7 +40,7 @@ In your `package.blood`, with SQLite:
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "exudate.data", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "data" }, caps: [.Clock] }
+        Dep { name: "exudate.data", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "data" }, caps: [.Clock] }
     ]
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }

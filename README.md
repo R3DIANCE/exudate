@@ -18,9 +18,9 @@ layer GreeterLive: Greeter {
     fn hello(name: str) -> str { "Hello, $name!" }
 }
 
-fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
+fn main() fails { std.os.Errno, exudate.ServeError } {
     provide { std.sys.Host, exudate.Visit.Live, GreeterLive, Greeter.Http.App, exudate.Requests(exudate.RequestsConfig {}) } {
-        http.serve(8080)?
+        exudate.serve(8080)?
     }
 }
 ```
@@ -72,7 +72,7 @@ layer NotesLive: Notes needs { exudate.Visit } {
     }
 }
 
-fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict, exudate.kit.BadRate } {
+fn main() fails { std.os.Errno, exudate.ServeError, exudate.kit.BadRate } {
     let keys = exudate.kit.ApiKeys.new()
     keys.add(exudate.kit.ApiKeys.hash("key-of-ada"), exudate.kit.KeyInfo { owner: "ada" })
     let docs = exudate.ApiDocsConfig { title: "Notes", contracts: [Notes.Http.contract()] }
@@ -87,7 +87,7 @@ fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict, exudate.kit
         exudate.Problems,
         exudate.Requests(exudate.RequestsConfig {}),
     } {
-        http.serve(8080)?
+        exudate.serve(8080)?
     }
 }
 ```
@@ -102,9 +102,56 @@ curl -X POST http://127.0.0.1:8080/notes -H "X-Api-Key: key-of-ada" -H "Content-
 
 The compiler checks the stack: a layer that needs a session store does not compile without one. Tests call the same stack with `http.call(.Get, "/notes")`, without a socket.
 
+## Handlers that wait
+
+A handler that waits gives its thread back, so one thread can have thousands of requests waiting. `exudate.work` hands slow work, such as a query of a blocking database client, to other threads:
+
+```blood
+@derive(http.Api)
+service Reports {
+    @http.get(path: "/reports/{name}")
+    fn report(name: str) -> str fails { exudate.WaitError }
+}
+
+layer ReportsLive: Reports needs { exudate.Waits } {
+    fn report(name: str) -> str fails { exudate.WaitError } {
+        let rows = exudate.work("count", name)?
+        "$name has $rows rows"
+    }
+}
+
+/// Runs on other threads, where it may block.
+layer Database: exudate.Worker needs { std.sys.Clock } {
+    fn run(job: exudate.Job) -> Result<str, str> {
+        std.sys.Clock.sleep(std.time.millis(50))
+        .Ok("${job.input.len()}")
+    }
+}
+
+fn main() fails { exudate.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, exudate.Visit.Live, Database, ReportsLive, Reports.Http.App } {
+        exudate.serve_and_work(8080)?
+    }
+}
+```
+
+`curl http://127.0.0.1:8080/reports/sales` answers `sales has 5 rows`.
+
+| Call | Waits for |
+| --- | --- |
+| `exudate.work(name, input)?`, `exudate.work_all(jobs)?` | Jobs on the threads of `serve_and_work` |
+| `exudate.sleep(duration)?` | Time |
+| `exudate.readable(socket, within)?` | Bytes on a socket of yours |
+
+Blood cannot pause a function. So after a wait the handler **runs again from the start**, and the waits it has finished return their results at once. Do nothing before a wait that must not happen twice, and put it into a job instead: jobs run once. Database clients such as `sql` block, so call them in a job.
+
+At most 10,000 requests wait at once, each for 30 seconds; beyond that the client gets 503 or 504. When a client leaves, its wait ends. `ServeConfig` changes the limits.
+
+On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off.
+
 ## Set up
 
-Blood asks you to approve what a package may do, and prints what is missing. With this `package.blood` both programs above compile:
+Blood asks you to approve what a package may do, and prints what is missing. With this `package.blood` the programs above compile:
 
 ```blood
 Package {
@@ -114,8 +161,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "kit" } }
+        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "kit" } }
     ]
     grants: [
         Grant { via: ["exudate", "schedule"], caps: [.Clock] }
@@ -128,7 +175,7 @@ Package {
 Then run `blood pkg lock` and `blood run main`. The same from the command line:
 
 ```sh
-blood pkg add github:R3DIANCE/exudate@v0.1.1 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:R3DIANCE/exudate@v0.2.0 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 It lists the `grants` to add before it changes anything.
@@ -189,8 +236,10 @@ None of the packages Blood marks as early is a direct dependency. One comes in t
 
 ## Limits
 
-- One thread answers the requests, one after the other. A slow handler holds up the others, so give slow work to a job. On Linux, `exudate.on_cores` runs a copy of the app on every core.
-- `http.serve` listens on this computer only, without TLS. End HTTPS at a proxy in front.
+- One thread answers the requests. A handler that computes for long or blocks holds up the others: give such work to `exudate.work`. On Linux, `exudate.on_cores` runs a copy of the app on every core.
+- A client that closes its sending side while its request waits counts as gone.
+- The wait for a socket is for reading only. Blood runs about 250 blocked threads per process, so that many jobs can block at once.
+- `exudate.serve` listens on this computer only, without TLS. End HTTPS at a proxy in front.
 - Schemas in the OpenAPI document name your types but do not list their fields, because Blood's contract does not carry them.
 - Sign-in with keys of big identity providers (RS256, JWKS) is not possible.
 - Tested on Windows and Linux with Blood 0.0.23. Not tested on macOS.

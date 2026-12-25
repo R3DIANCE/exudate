@@ -13,7 +13,7 @@ layer ShopLive: Shop {
     fn order(id: u64) -> str { "order $id" }
 }
 
-fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
+fn main() fails { std.os.Errno, exudate.ServeError } {
     provide {
         std.sys.Host, exudate.Visit.Live, ShopLive, Shop.Http.App,
         exudate.observe.Meters.Live("shop"), exudate.observe.Trace.Live, std.Log.Null, log.Stderr(log.Stderr.Config {}),
@@ -22,7 +22,7 @@ fn main() fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
         exudate.observe.Measured(exudate.observe.MeasuredConfig { token: "for-prometheus" }),
         exudate.Requests(exudate.RequestsConfig {}),
     } {
-        http.serve(8080)?
+        exudate.serve(8080)?
     }
 }
 ```
@@ -44,8 +44,8 @@ Blood asks you to approve what a package may do. In your `package.blood`:
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
-        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate.observe", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.1.1", path: "observe" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate.observe", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "observe" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["exudate", "schedule"], caps: [.Clock] }
