@@ -35,3 +35,23 @@ jobs:
           echo "== flat"; sudo "$perf" report -i flat.data --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -110 | cut -c1-200
           echo "== with callees"; sudo "$perf" report -i deep.data --children -g none --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -110 | cut -c1-200
           kill %1
+      # Few requests at a fixed rate, where every request pays for its own wake-up.
+      - name: At a low rate
+        run: |
+          perf=$(ls /usr/lib/linux-tools*/*/perf | tail -1); sudo apt-get install -y -qq strace >/dev/null
+          curl -fsSL --retry 5 -o oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64; chmod +x oha
+          used() { awk '{print $14, $15}' "/proc/$1/stat"; }
+          for round in 1 2; do for way in bare std poll ring; do
+            taskset -c 0 ./server 8080 dataset.json $way & p=$!; sleep 1
+            load() { taskset -c 2,3 ./oha --no-tui -z "$1s" -q 15000 -c 16 --latency-correction "http://127.0.0.1:8080${{ inputs.path }}" > oha.txt; }
+            load 2; a=($(used $p)); load 8; b=($(used $p))
+            n=$(grep -oE '\[200\] [0-9]+' oha.txt | cut -d' ' -f2)
+            echo "$way: $n requests, user $(( (b[0]-a[0])*10000/ (n/1000) )) ns, system $(( (b[1]-a[1])*10000/ (n/1000) )) ns each"
+            if [ $round = 2 ]; then
+              load 6 & sleep 1
+              sudo "$perf" record -q -F 4999 -e cpu-clock -o low.data -p $p -- sleep 4; wait $!
+              sudo "$perf" report -i low.data --sort dso,symbol --stdio 2>/dev/null | grep -v '^#' | grep . | head -45 | cut -c1-130
+              load 4 & sleep 1; sudo timeout -s INT 2 strace -c -f -p $p 2>&1 | head -12; wait %% || true
+            fi
+            kill $p; wait $p || true
+          done; done

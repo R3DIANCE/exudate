@@ -19,7 +19,7 @@ layer GreeterLive: Greeter {
 }
 
 fn main() fails { std.os.Errno, exudate.ServeError } {
-    provide { std.sys.Host, exudate.Visit.Live, GreeterLive, Greeter.Http.App, exudate.Requests(exudate.RequestsConfig {}) } {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, GreeterLive, Greeter.Http.App, exudate.Requests(exudate.RequestsConfig {}) } {
         exudate.serve(8080)?
     }
 }
@@ -77,7 +77,7 @@ fn main() fails { std.os.Errno, exudate.ServeError, exudate.kit.BadRate } {
     keys.add(exudate.kit.ApiKeys.hash("key-of-ada"), exudate.kit.KeyInfo { owner: "ada" })
     let docs = exudate.ApiDocsConfig { title: "Notes", contracts: [Notes.Http.contract()] }
     provide {
-        std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App,
+        std.sys.Host, std.Log.Null, exudate.Visit.Live, NotesLive, Notes.Http.App,
         // Each layer wraps those above it, so a request passes them from the bottom up.
         exudate.Require(exudate.RequireConfig { paths: exudate.Paths { only: ["/notes"] } }),
         exudate.Keys(move keys, exudate.KeysConfig {}),
@@ -129,7 +129,7 @@ layer Database: exudate.Worker needs { std.sys.Clock } {
 }
 
 fn main() fails { exudate.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks, exudate.Visit.Live, Database, ReportsLive, Reports.Http.App } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, exudate.Visit.Live, Database, ReportsLive, Reports.Http.App } {
         exudate.serve_and_work(8080)?
     }
 }
@@ -147,7 +147,7 @@ Blood cannot pause a function. So after a wait the handler **runs again from the
 
 At most 10,000 requests wait at once, each for 30 seconds; beyond that the client gets 503 or 504. When a client leaves, its wait ends. `ServeConfig` changes the limits.
 
-On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off.
+On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which: provide `log.Stderr` of Blood's `log` package in place of `std.Log.Null` to see it. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off.
 
 ## Set up
 

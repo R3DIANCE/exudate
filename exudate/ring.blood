@@ -23,6 +23,9 @@ priv struct Rig {
     alarms: u64 = 0,
     alarm_at: u64 = 0,
     again: Vec<u64> = [],
+    /// Something was handed over to be sent. That is mostly done as it is submitted, so there is news
+    /// at once, and no need to set a timer first.
+    sends: bool = false,
 }
 
 /// False when there is no ring here, and nothing was served.
@@ -67,7 +70,8 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         let until: Option<u64> = f.timers.next_cached()
         if shut > now.ms { until = .Some(std.num.min(until ?? shut, shut)) }
         if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
-        let least: u32 = if rig.again.len() > 0 { 0 } else { 1 }
+        let least: u32 = if rig.again.len() > 0 || rig.sends { 0 } else { 1 }
+        rig.sends = false
         if least > 0 && f.rest(until, now) is .Some(ns) {
             let at = std.sys.Clock.now() + ns
             if ns == 0 { least = 0 } else if rig.alarms == 0 || rig.alarm_at > at {
@@ -207,6 +211,7 @@ priv fn attend(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring, mut
                 .Queued => {
                     f.seats[i].sending = true
                     f.seats[i].send_on = true
+                    rig.sends = true
                 }
                 .Empty { buf } | .Full { buf } => {
                     f.seats[i].conn.tx = move buf
