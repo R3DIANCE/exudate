@@ -33,9 +33,9 @@ jobs:
         env: { ENTRIES: "${{ inputs.entries }}" }
         run: |
           for e in $ENTRIES; do case $e in exudate@*)
-            c=${e#exudate@}; rm -rf ../ha/frameworks/exudate; cp -r arena/entry ../ha/frameworks/exudate
+            c=${e#exudate@}; args=; [ "$c" = "${c%:*}" ] || args=${c#*:}; c=${c%:*}; rm -rf ../ha/frameworks/exudate; cp -r arena/entry ../ha/frameworks/exudate
             sed -i "s/^ARG EXUDATE=.*/ARG EXUDATE=$c/" ../ha/frameworks/exudate/Dockerfile
-            echo "== $e"; (cd ../ha && ./scripts/validate.sh exudate) || exit 1 ;;
+            echo "== $e"; (cd ../ha && FRAMEWORK_CMD_ARGS=$args ./scripts/validate.sh exudate) || exit 1 ;;
           esac; done
   measure:
     needs: validate
