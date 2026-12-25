@@ -145,3 +145,16 @@ test "a whole stack answers real requests on a loopback socket" {
         }
     }
 }
+
+test "the client made from the service talks through the whole stack" {
+    provide {
+        std.sys.Host, exudate.Visit.Live, NotesLive, Notes.Http.App, exudate.Require(exudate.RequireConfig { paths: exudate.Paths { only: ["/admin"] } }),
+        exudate.Compress(exudate.CompressConfig {}), exudate.Problems, exudate.Requests(exudate.RequestsConfig {}), http.Call.Loopback,
+    } {
+        let api = Notes.Http.Client { base: "http://local" }
+        let made = api.add(NewNote { text: "milk" })?
+        assert api.one(made.id, .None)? == made
+        assert !(try api.add(NewNote { text: "" })).is_ok()
+        assert !(try api.who()).is_ok()
+    }
+}

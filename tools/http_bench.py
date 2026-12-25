@@ -44,7 +44,7 @@ try:
         for mode in ("", "cors"):
             port += 1
             began = time.perf_counter()
-            p = subprocess.Popen(command + [str(port)] + ([mode] if mode else []), stdout=subprocess.DEVNULL)
+            p = subprocess.Popen(command + [str(port)] + ([mode] if mode else []), stdout=subprocess.DEVNULL, env={**os.environ, "NODE_ENV": "production"})
             while True:
                 try:
                     # Windows needs half a second to refuse a connection, so do not wait for that.

@@ -1,0 +1,45 @@
+/// Server-sent events: news for browsers over plain HTTP.
+namespace exudate.socket
+
+pub struct StreamsConfig {
+    /// The route that becomes a stream.
+    pub path: str = "/events",
+    /// Seconds between the comments that keep proxies from closing a quiet stream.
+    pub heartbeat: u64 = 20,
+}
+
+/// Turns a GET for `path` into a stream of events. Provide it over `http.Exchange.FromApp`, with
+/// `http.SseHub.Memory` in the stack.
+///
+/// Your app first answers `path` like any GET, so all its layers apply. The body of an answer of 200
+/// to 299 has the topics the client may hear, one per line. Any other answer goes back to the client.
+/// Send with `http.SseHub.publish("topic", http.SseFrame.data("text"))`.
+pub layer Streams(move cfg: StreamsConfig): http.Exchange needs { http.Exchange, http.SseHub } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let path: [u8] = cfg.path
+        if req.path() != path || req.method() != .Get { return http.Exchange.handle(meta, mut req, body) }
+        let answer = http.Exchange.handle(meta, mut req, body)
+        let topics = ""
+        match move answer {
+            .Reply(r) => {
+                if r.status < 200 || r.status > 299 { return .Reply(move r) }
+                topics = std.text.from_utf8_lossy(r.body.as_bytes())
+            }
+            other => return other,
+        }
+        for t in topics.split("\n") {
+            if t.len() > 0 && !http.SseHub.subscribe(meta.conn_id, t) {
+                http.SseHub.unsubscribe_all(meta.conn_id)
+                return .Reply(http.problem(503, "There are too many streams."))
+            }
+        }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: cfg.heartbeat * 1_000 } }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
+}

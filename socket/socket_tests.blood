@@ -170,3 +170,51 @@ test "the gate asks the app, and turns pages of other sites away" {
         assert http.call_exchange(good.clone().header("X-Name", "ada").header("Origin", "https://ok.example")).status == 101
     }
 }
+
+layer News: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/events", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.header("X-Name") { .Some(n) => http.Response.text(200, "all\nto-$n"), .None => http.problem(401, "") }
+    }
+}
+
+/// Publishes as soon as somebody listens.
+layer Paper: http.Ticker, Shift needs { http.SseHub } {
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let printed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if http.SseHub.subscriber_count("to-ada") > 0 && printed.fetch_add(1, .Relaxed) == 0 {
+            let _ = http.SseHub.publish("all", http.SseFrame.data("one"))
+            let _ = http.SseHub.publish("to-bob", http.SseFrame.data("secret"))
+            let _ = http.SseHub.publish("to-ada", http.SseFrame { event: "note", data: "two\nlines" })
+        }
+        if done.load(.Acquire) { .Stop } else { .Continue }
+    }
+    fn over() { done.store(true, .Release) }
+}
+
+test "events reach those who may hear them, over real sockets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone, http.SseHub.Memory(http.SseHubConfig {}), News, http.Exchange.FromApp, Streams(StreamsConfig {}), Paper, http.WorkerLane.None, http.PipeLane.None } {
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let req = http.ClientRequest.get("http://127.0.0.1:$port/events").with_header("X-Name", "ada")?
+            let client = fork {
+                defer Shift.over()
+                let heard: Vec<str> = []
+                let head = http.stream_request_sse(req, http.StreamConfig { allow_http: true, allow_private_ips: true }, { e =>
+                    heard.push("${e.event}: ${e.data}")
+                    heard.len() < 2
+                })?
+                assert head.status == 200
+                heard
+            }
+            let served: Option<()> = try http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 })
+            let heard = client.join()?
+            assert served is .Some(_)
+            assert heard == ["message: one", "note: two\nlines"]
+        }
+        assert http.call_exchange(http.TestReq.get("/events")).status == 401
+    }
+}
