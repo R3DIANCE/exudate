@@ -147,7 +147,7 @@ Blood cannot pause a function. So after a wait the handler **runs again from the
 
 At most 10,000 requests wait at once, each for 30 seconds; beyond that the client gets 503 or 504. When a client leaves, its wait ends. `ServeConfig` changes the limits.
 
-On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which: provide `log.Stderr` of Blood's `log` package in place of `std.Log.Null` to see it. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off.
+On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which: provide `log.Stderr` of Blood's `log` package in place of `std.Log.Null` to see it. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off, which was 10% faster for replies of 68 KB and slower for small ones.
 
 ## Set up
 
