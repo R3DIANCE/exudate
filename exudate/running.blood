@@ -82,7 +82,7 @@ pub layer Problems: http.App needs { http.App, Visit } {
         let shown = ProblemReply {
             title: http.reason(r.status),
             status: r.status,
-            detail: if r.status < 500 && r.content_type.starts_with("text/plain") { std.text.from_utf8_lossy(r.body.as_bytes()) } else { "" },
+            detail: if r.status < 500 && r.content_type.starts_with("text/plain") { more_than_reason(r) } else { "" },
             instance: match Visit.id() { "" => "", id => "urn:uuid:$id" },
             errors: move issues,
         }
@@ -90,6 +90,12 @@ pub layer Problems: http.App needs { http.App, Visit } {
         out.headers = r.headers.clone()
         out
     }
+}
+
+/// The text of a reply, unless it only repeats the name of the status.
+priv fn more_than_reason(r: http.Response) -> str {
+    let text = std.text.from_utf8_lossy(r.body.as_bytes())
+    if text.trim() == http.reason(r.status) { "" } else { text }
 }
 
 @derive(std.Json)

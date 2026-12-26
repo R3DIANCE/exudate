@@ -122,6 +122,7 @@ priv fn serve_here(listener: std.os.Fd, options: http.ServeOptions, config: Serv
             .Ok(())
         } catch {
             std.sys.IoError { path, kind } => .Err(ServeError { message: "$path: $kind" }),
+            http.RouteConflict.InvalidPattern { path, reason, .. } => .Err(ServeError { message: "$path: $reason" }),
             http.RouteConflict.Duplicate { path, .. } => .Err(ServeError { message: "two routes for $path" }),
             _ => .Err(ServeError { message: "routes that nobody can tell apart" }),
         }

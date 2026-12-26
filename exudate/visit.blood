@@ -36,6 +36,11 @@ pub service Visit {
     fn swap_issues(move issues: Vec<exudate.kit.Issue>) -> Vec<exudate.kit.Issue>
 }
 
+/// Who calls, as [[Visit.caller]].
+pub fn caller() -> Option<Caller> needs { Visit } { Visit.caller() }
+/// The id of the caller, or nothing.
+pub fn user() -> str needs { Visit } { match Visit.caller() { .Some(c) => c.id, .None => "" } }
+
 /// The input breaks rules. Answered with 422.
 @derive(Eq, Show)
 pub struct Invalid {}

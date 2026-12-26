@@ -1,0 +1,240 @@
+/// Routes as functions, for apps that do not want a service: no declaration, no layer, no client.
+///
+///     provide {
+///         exudate.Routes(exudate
+///             .get("/hello/{name}") { c => c.text("Hello, ${c.path("name")}!") }
+///             .post("/echo") { c => c.json(c.input<Message>()?) }),
+///         exudate.Usual,
+///     } { exudate.run() }
+namespace exudate
+
+pub struct Row { priv method: http.Method, priv path: str, priv run: fn(mut Call) -> Result<(), Stop> }
+
+/// Paths and the functions that answer them.
+pub struct Table { priv rows: Vec<Row> = [] }
+
+pub fn get(path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { Table {}.on(.Get, path, run) }
+pub fn post(path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { Table {}.on(.Post, path, run) }
+
+pub fn Table.get(move t: Table, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { t.on(.Get, path, run) }
+pub fn Table.post(move t: Table, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { t.on(.Post, path, run) }
+pub fn Table.put(move t: Table, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { t.on(.Put, path, run) }
+pub fn Table.patch(move t: Table, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { t.on(.Patch, path, run) }
+pub fn Table.delete(move t: Table, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table { t.on(.Delete, path, run) }
+
+/// A route for any method.
+pub fn Table.on(move t: Table, method: http.Method, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table {
+    t.rows.push(Row { method, path: path.clone(), run })
+    t
+}
+
+/// Puts the routes of another table under a path: `.under("/api", api())`.
+pub fn Table.under(move t: Table, prefix: str, move other: Table) -> Table {
+    for r in move other.rows { t.rows.push(Row { path: "$prefix${r.path}", ..r }) }
+    t
+}
+
+/// Adds the routes of a [[Table]] to an app that has others, such as those of a typed service.
+pub layer AlsoRoutes(move table: Table): http.App needs { http.App, Visit, Waits, Session, std.Log } {
+    /// The ids below it belong to the others.
+    let first: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        let n = b.len().to_u32()
+        first.store(n, .Relaxed)
+        for i in 0..table.rows.len() { b.add(table.rows[i].method, table.rows[i].path, n + i.to_u32())? }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let n = first.load(.Relaxed)
+        if req.route_id == http.NO_ROUTE || req.route_id < n || (req.route_id - n).to_u64() >= table.rows.len() { return http.App.handle(mut req) }
+        let run = table.rows[(req.route_id - n).to_u64()].run
+        let c = open_call(mut req)
+        loop { if c.over(run(mut c)) { break } }
+        close_call(move c, mut req)
+    }
+}
+
+/// Answers with a [[Table]], as the whole app.
+pub layer Routes(move table: Table): http.App needs { Visit, Waits, Session, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..table.rows.len() { b.add(table.rows[i].method, table.rows[i].path, i.to_u32())? }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let run = table.rows[req.route_id.to_u64()].run
+        let c = open_call(mut req)
+        loop { if c.over(run(mut c)) { break } }
+        close_call(move c, mut req)
+    }
+}
+
+pub struct StateRow<S: Discard> { priv method: http.Method, priv path: str, priv run: fn(mut S, mut Call) -> Result<(), Stop> }
+
+/// A [[Table]] whose functions share a value, see [[State]].
+pub struct StateTable<S: Discard> { priv rows: Vec<StateRow<S>> = [] }
+
+pub fn StateTable.new<S>() -> StateTable<S> { StateTable<S> {} }
+
+/// The value the functions of an app share, for the layer [[State]] writes.
+pub fn shared<S: std.Portable + std.Storable>(move state: S) -> std.sync.Shared<std.sync.Mutex<Option<S>>> { std.sync.Shared.new_mutex<Option<S>>(.Some(state)) }
+
+pub fn StateTable.get<S>(move t: StateTable<S>, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> { t.on(.Get, path, run) }
+pub fn StateTable.post<S>(move t: StateTable<S>, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> { t.on(.Post, path, run) }
+pub fn StateTable.put<S>(move t: StateTable<S>, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> { t.on(.Put, path, run) }
+pub fn StateTable.patch<S>(move t: StateTable<S>, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> { t.on(.Patch, path, run) }
+pub fn StateTable.delete<S>(move t: StateTable<S>, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> { t.on(.Delete, path, run) }
+
+/// A route for any method.
+pub fn StateTable.on<S>(move t: StateTable<S>, method: http.Method, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> {
+    t.rows.push(StateRow<S> { method, path: path.clone(), run })
+    t
+}
+
+/// Puts the routes of another table under a path: `.under("/api", api())`.
+pub fn StateTable.under<S>(move t: StateTable<S>, prefix: str, move other: StateTable<S>) -> StateTable<S> {
+    for r in move other.rows { t.rows.push(StateRow<S> { path: "$prefix${r.path}", ..r }) }
+    t
+}
+
+/// Derive it on the struct with what the functions of an app share. It writes the layer `<Name>.Routes`,
+/// and `<Name>.get`, `.post`, `.put`, `.patch` and `.delete` to begin its table with:
+///
+///     @derive(exudate.State)
+///     struct Notes { kept: Vec<Note> = [] }
+///
+///     Notes.Routes(exudate.shared(Notes {}), Notes.get("/notes") { n, c => c.json(n.kept) })
+///
+/// One request at a time has the value, so its functions change it as they like.
+@deriver(derive_state, outputs: ["layer {T}.Routes", "fn {T}.get", "fn {T}.post", "fn {T}.put", "fn {T}.patch", "fn {T}.delete"], uses: [
+    http.App, StateTable, Call, Stop, std.Result, std.Option, std.sync.Shared, std.sync.Mutex, Visit, Waits, Session, std.Log,
+    exudate.internal.state_routes, exudate.internal.state_answer, exudate.internal.begin,
+])
+pub trait State {}
+
+@budget(max_steps: 200000)
+pub fn derive_state(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { state_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn state_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { .. } = info.shape else { fail std.meta.Refused { field: "", reason: "only a struct can be the state of an app" } }
+    let b = std.meta.builder(s)
+    let state = std.meta.named_ty(mut b, s.target)
+    let table = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "exudate.StateTable")?, args: [state] })
+    let needs: Vec<std.meta.Ty> = []
+    for name in ["exudate.Visit", "exudate.Waits", "exudate.Session", "std.Log"] { needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, name)?)) }
+    let routes = std.meta.declared_use(s, "exudate.internal.state_routes")?
+    let answer = std.meta.declared_use(s, "exudate.internal.state_answer")?
+    let maybe = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Option")?, args: [state] })
+    let lock = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.sync.Mutex")?, args: [maybe] })
+    let kept = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.sync.Shared")?, args: [lock] })
+    let k = std.meta.local(mut b, "kept")
+    let t = std.meta.local(mut b, "table")
+    let builder = std.meta.local(mut b, "b")
+    let req = std.meta.local(mut b, "req")
+    let route_args: Vec<std.meta.CallArg> = [std.meta.read_arg(t), std.meta.inout_arg(builder)]
+    let answer_args: Vec<std.meta.CallArg> = [std.meta.read_arg(k), std.meta.read_arg(t), std.meta.inout_arg(req)]
+    let items: Vec<std.meta.Item> = [std.meta.Item.Layer {
+        name: "${info.name}.Routes",
+        params: [
+            std.meta.ParamSig { name: "kept", ty: kept, convention: .Move, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "table", ty: table, convention: .Move, attrs: [], refined: .None },
+        ],
+        needs,
+        ops: [
+            std.meta.ImplFn { name: "routes", overflow: .Default, body: quote { $routes::<$(state)>(..$route_args)? } },
+            std.meta.ImplFn { name: "handle", overflow: .Default, body: quote { $answer::<$(state)>(..$answer_args) } },
+        ],
+        target: .Some(std.meta.declared_use(s, "http.App")?),
+    }]
+
+    let call = std.meta.named_ty(mut b, std.meta.declared_use(s, "exudate.Call")?)
+    let stop = std.meta.named_ty(mut b, std.meta.declared_use(s, "exudate.Stop")?)
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let text = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let result = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Result")?, args: [unit, stop] })
+    let run = std.meta.push_ty(mut b, std.meta.TyNode.Fn { ty: std.meta.FnType { from: std.meta.FromClause { rows: [] }, params: [.Mut { ty: state }, .Mut { ty: call }], ret: result } })
+    let begin = std.meta.declared_use(s, "exudate.internal.begin")?
+    for i in 0..METHODS.len() {
+        let which = std.meta.uint_lit(mut b, i)
+        let path = std.meta.param(mut b, 0)
+        let f = std.meta.param(mut b, 1)
+        items.push(std.meta.Item.Fn {
+            name: "${info.name}.${METHODS[i].0}",
+            params: [
+                std.meta.ParamSig { name: "path", ty: text, convention: .Read, attrs: [], refined: .None },
+                std.meta.ParamSig { name: "run", ty: run, convention: .Read, attrs: [], refined: .None },
+            ],
+            return_type: table,
+            needs: [],
+            overflow: .Default,
+            body: quote { $begin::<$(state)>($which, $path, $f) },
+        })
+    }
+    std.meta.items(b, items)
+}
+
+priv const METHODS: [(str, http.Method); 5] = [("get", .Get), ("post", .Post), ("put", .Put), ("patch", .Patch), ("delete", .Delete)]
+
+pub fn exudate.internal.begin<S>(which: u64, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> {
+    StateTable.new<S>().on(METHODS[which].1, path, run)
+}
+
+pub fn exudate.internal.state_routes<S>(table: StateTable<S>, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..table.rows.len() { b.add(table.rows[i].method, table.rows[i].path, i.to_u32())? }
+}
+
+pub fn exudate.internal.state_answer<S: std.Portable + std.Storable>(kept: std.sync.Shared<std.sync.Mutex<Option<S>>>, table: StateTable<S>, mut req: http.Request) -> http.Response needs { Visit, Waits, Session, std.Log } {
+    if http.unmatched_response(req) is .Some(r) { return r }
+    let run = table.rows[req.route_id.to_u64()].run
+    let c = open_call(mut req)
+    // Out of the lock while the function has it, because a lock cannot lend it to a stored function.
+    let now = kept.with_mutex { mut k => std.mem.take(mut k) }
+    match move now {
+        .Some(s) => {
+            loop { if c.over(run(mut s, mut c)) { break } }
+            kept.with_mutex { mut k => k = .Some(s) }
+        }
+        .None => { let _ = c.send(http.Response.status(503)) }
+    }
+    close_call(move c, mut req)
+}
+
+priv fn open_call(mut req: http.Request) -> Call needs { Visit, Session } {
+    Call {
+        req: std.mem.replace(mut req, http.Request.from_wire(req.wire(), std.bytes.Bytes.new())),
+        who: Visit.caller(), id: Visit.id(), nonce: Visit.nonce(), language: Visit.language(),
+        state: Session.swap(SessionState {}),
+    }
+}
+
+/// Whether the function is done. If it is not, it came to a wait that is over, and runs again.
+priv fn Call.over(mut c: Call, got: Result<(), Stop>) -> bool needs { Waits } {
+    if std.mem.take(mut c.ask) is .Some(w) {
+        let past = Waits.wait(w)
+        if past is .Parked { return true }
+        c.waited.push(move past)
+        c.at = 0
+        c.reply = .None
+        c.lines = ""
+        return false
+    }
+    if got is .Err(s) && c.reply is .None { c.reply = .Some(http.Response.status(s.status)) }
+    true
+}
+
+/// Gives back what the request brought, and the reply.
+priv fn close_call(move c: Call, mut req: http.Request) -> http.Response needs { Visit, Session, std.Log } {
+    let r = std.mem.take(mut c.reply) ?? http.Response.no_content()
+    let _ = Session.swap(std.mem.replace(mut c.state, SessionState {}))
+    if c.no_session {
+        std.Log.error("a route uses the session, and no Sessions layer is in the stack")
+        r = http.Response.status(500)
+    }
+    if c.issues.len() > 0 { let _ = Visit.swap_issues(std.mem.take(mut c.issues)) }
+    if c.lines.len() > 0 { r.headers.push(c.lines) }
+    let Call { req: back, .. } = move c
+    req = move back
+    r
+}

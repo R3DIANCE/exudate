@@ -37,14 +37,16 @@ pub layer Limit(move cfg: LimitConfig): http.App needs { http.App, Visit, Waits,
             let key = limit_key(cfg.by, req)
             let now = std.sys.Clock.now()
             let wait: Option<u64> = counts.with { mut c => c.take(key, now) }
-            if wait is .Some(ns) {
-                let r = problem(429, "Too many requests.")
-                put(mut r, "Retry-After", "${std.num.max(ns / 1_000_000_000 + (if ns % 1_000_000_000 > 0 { 1u64 } else { 0u64 }), 1u64)}")
-                return r
-            }
+            if wait is .Some(ns) { return too_many(ns) }
         }
         http.App.handle(mut req)
     }
+}
+
+priv fn too_many(wait_ns: u64) -> http.Response {
+    let r = problem(429, "Too many requests.")
+    put(mut r, "Retry-After", "${std.num.max(wait_ns / 1_000_000_000 + (if wait_ns % 1_000_000_000 > 0 { 1u64 } else { 0u64 }), 1u64)}")
+    r
 }
 
 priv fn limiter(cfg: LimitConfig) -> std.sync.Mutex<exudate.kit.Limiter> needs { std.sys.Random } fails { std.os.Errno, exudate.kit.BadRate } {
@@ -60,3 +62,61 @@ priv fn limit_key(by: LimitBy, req: http.Request) -> str needs { Visit } {
         .Header(name) => match req.header(name) { .Some(v) => "h$v", .None => "" },
     }
 }
+
+/// How much [[AtMost]] lets through. Set one of the three rates.
+pub struct AtMostConfig {
+    pub per_second: u64 = 0,
+    pub per_minute: u64 = 0,
+    pub per_hour: u64 = 0,
+    /// How many requests may come at once. 0 stands for a quarter of the rate.
+    pub burst: u64 = 0,
+    pub by: LimitBy = .Everyone,
+    pub paths: Paths = Paths {},
+}
+
+/// [[Limit]] in short: `exudate.AtMost(per_minute: 60, by: .Caller)`. An app with a rate that makes no
+/// sense does not start, and the message of [[ServeError]] says why.
+pub layer AtMost(move cfg: AtMostConfig): http.App needs { http.App, Visit, Waits, std.sys.Clock, std.sys.Random } {
+    let gate: std.sync.Mutex<Gate> = gate_of(cfg)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let wrong = gate.with { g => g.wrong.clone() }
+        if wrong.len() > 0 { fail http.RouteConflict.InvalidPattern { index: 0, path: "exudate.AtMost", reason: wrong } }
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if cfg.paths.cover(req.path()) && !Waits.again() {
+            let key = limit_key(cfg.by, req)
+            let now = std.sys.Clock.now()
+            let wait: Option<u64> = gate.with { mut g => g.limiter.take(key, now) }
+            if wait is .Some(ns) { return too_many(ns) }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+priv fn AtMostConfig.rate(c: AtMostConfig) -> exudate.kit.Rate {
+    if c.per_second > 0 { return exudate.kit.Rate.per_second(c.per_second) }
+    if c.per_minute > 0 { return exudate.kit.Rate.per_minute(c.per_minute) }
+    exudate.kit.Rate.per_hour(c.per_hour)
+}
+priv fn AtMostConfig.at_once(c: AtMostConfig) -> u64 { if c.burst > 0 { c.burst } else { std.num.max(c.rate().count / 4, 1u64) } }
+
+
+priv struct Gate { limiter: exudate.kit.Limiter, wrong: str = "" }
+
+/// With something in `wrong` the app does not start, so the limiter does not matter then.
+priv fn gate_of(cfg: AtMostConfig) -> std.sync.Mutex<Gate> needs { std.sys.Random } {
+    let set = 0u64
+    for one in [cfg.per_second, cfg.per_minute, cfg.per_hour] { if one > 0 { set += 1 } }
+    let gate = try {
+        Gate { limiter: exudate.kit.Limiter.new(cfg.rate(), cfg.at_once(), 100_000, std.crypto.SipKey.random()?)?, wrong: if set == 1 { "" } else { "set one of per_second, per_minute and per_hour" } }
+    } catch {
+        std.os.Errno { .. } => Gate { limiter: exudate.kit.Limiter.nearly_closed(NO_KEY), wrong: "no random bytes" },
+        exudate.kit.BadRate {} => Gate { limiter: exudate.kit.Limiter.nearly_closed(NO_KEY), wrong: "set one of per_second, per_minute and per_hour, not too large" },
+    }
+    std.sync.Mutex.new<Gate>(gate)
+}
+
+priv const NO_KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0u8; 16])

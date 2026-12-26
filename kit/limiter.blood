@@ -36,6 +36,11 @@ pub fn Limiter.new(rate: Rate, burst: u64, max_names: u64, key: std.crypto.SipKe
     Limiter { full_at: std.SecureMap.with_key<str, u64>(key), shared: 0, step, burst: burst * step, max: max_names, sweep_at: 0 }
 }
 
+/// One request an hour for everybody together: what to put where the wanted limiter was refused.
+pub fn Limiter.nearly_closed(key: std.crypto.SipKey) -> Limiter {
+    Limiter { full_at: std.SecureMap.with_key<str, u64>(key), shared: 0, step: 3_600_000_000_000, burst: 3_600_000_000_000, max: 1, sweep_at: 0 }
+}
+
 /// How many names are remembered.
 pub fn Limiter.len(l: Limiter) -> u64 { l.full_at.len() }
 

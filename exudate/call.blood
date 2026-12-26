@@ -1,0 +1,215 @@
+/// What a function route gets, and what it answers with.
+namespace exudate
+
+/// Ends a function route early. `?` hands it on.
+@derive(Copy)
+pub struct Stop { pub status: u16 }
+
+/// One request, for the functions of [[Table]] and [[StateTable]].
+///
+/// Reading something the client got wrong gives a [[Stop]] with the right answer in it, so `?` is all
+/// a route needs.
+pub struct Call {
+    pub req: http.Request,
+    priv who: Option<Caller> = .None,
+    priv id: str = "",
+    priv nonce: str = "",
+    priv language: str = "",
+    priv issues: Vec<exudate.kit.Issue> = [],
+    priv reply: Option<http.Response> = .None,
+    /// Header lines for the reply.
+    priv lines: str = "",
+    /// The waits that are over, how many of them this run has come to, and the one it stopped for.
+    priv waited: Vec<Waited> = [],
+    priv at: u64 = 0,
+    priv ask: Option<Wait> = .None,
+    priv state: SessionState = SessionState {},
+    /// It asked for a session, and there is none in the stack.
+    priv no_session: bool = false,
+}
+
+/// The part of the path that `{name}` stands for.
+pub fn Call.path(c: Call, name: str) -> str {
+    let slot = slot_of(c.req.pattern, name) catch { NoSlot {} => return "" }
+    c.req.param(slot) ?? ""
+}
+
+/// The same as a whole number. Anything else is answered with 404.
+pub fn Call.number(c: Call, name: str) -> Result<u64, Stop> {
+    .Ok(std.num.parse_u64(c.path(name)) catch { _ => return .Err(c.no(404)) })
+}
+
+/// A value of the query: `page` in `/notes?page=2`.
+pub fn Call.query(c: Call, name: str) -> Option<str> {
+    found_in(http.Form.parse(std.text.from_utf8_lossy(c.req.query())), name)
+}
+
+/// A field of a form the client sent.
+pub fn Call.form(c: Call, name: str) -> Option<str> {
+    found_in(http.Form.parse(std.text.from_utf8_lossy(c.req.body_bytes())), name)
+}
+
+pub fn Call.header(c: Call, name: str) -> Option<str> { c.req.header(name) }
+pub fn Call.cookie(c: Call, name: str) -> Option<str> { http.Cookie.get(c.req.header("Cookie") ?? "", name) }
+
+/// Reads the JSON body and checks it by the rules on its type, see `exudate.kit.Valid`. What breaks a
+/// rule is answered with 422 and all rules it breaks.
+pub fn Call.input<T: std.Json + exudate.kit.Valid>(mut c: Call) -> Result<T, Stop> {
+    let value = c.body<T>()?
+    let found = exudate.kit.issues(value)
+    if found.len() > 0 {
+        c.issues = move found
+        return .Err(c.no(422))
+    }
+    .Ok(value)
+}
+
+/// Reads the JSON body without checking more than its shape.
+pub fn Call.body<T: std.Json>(mut c: Call) -> Result<T, Stop> {
+    try { .Ok(c.req.json<T>()?) } catch {
+        http.Answered { answer } => {
+            let status = answer.status
+            c.reply = .Some(answer)
+            .Err(c.no(status))
+        }
+    }
+}
+
+/// Who calls, when a sign-in layer such as [[Keys]] found out.
+pub fn Call.caller(c: Call) -> Option<Caller> { c.who.clone() }
+
+/// The id of the caller, or nothing.
+pub fn Call.user(c: Call) -> str { match c.who { .Some(w) => w.id.clone(), .None => "" } }
+
+/// The id of the request, for logs.
+pub fn Call.id(c: Call) -> str { c.id.clone() }
+/// The nonce of the Content-Security-Policy, for inline scripts and styles.
+pub fn Call.nonce(c: Call) -> str { c.nonce.clone() }
+/// The language to answer in, when the [[Languages]] layer is there.
+pub fn Call.language(c: Call) -> str { c.language.clone() }
+
+/// A value of the session. Put [[Sessions]] or [[CookieSessions]] into the stack: without one of them
+/// a route that uses the session is answered with 500, and `std.Log` says why.
+pub fn Call.session(mut c: Call, key: str) -> Option<str> {
+    c.look_for_session()
+    c.state.get(key)
+}
+pub fn Call.put_session(mut c: Call, key: str, value: str) {
+    c.look_for_session()
+    c.state.set(key, value)
+}
+/// Removes a value and returns it: a message for the next page.
+pub fn Call.take_session(mut c: Call, key: str) -> Option<str> {
+    c.look_for_session()
+    c.state.take(key)
+}
+/// Gives the session a new id. Call it when somebody signs in, see [[Session.renew]].
+pub fn Call.renew_session(mut c: Call) {
+    c.look_for_session()
+    c.state.renew()
+}
+pub fn Call.end_session(mut c: Call) {
+    c.look_for_session()
+    c.state.destroy()
+}
+priv fn Call.look_for_session(mut c: Call) { if c.state.started == 0 { c.no_session = true } }
+
+/// Lets the request wait, without holding up others. The function **runs again from its start** when the
+/// wait is over, so change nothing in front of it. The same goes for [[Call.work]].
+pub fn Call.sleep(mut c: Call, time: std.time.Duration) -> Result<(), Stop> {
+    if time.ns <= 0 { return .Ok(()) }
+    match c.wait(.Sleep { ns: time.ns.to_u64() }) { .Ok(_) => .Ok(()), .Err(s) => .Err(s) }
+}
+
+/// Has a job done by the [[Worker]] on another thread, and waits for its result. The job runs once.
+pub fn Call.work(mut c: Call, name: str, input: str) -> Result<str, Stop> {
+    match c.wait(.Work { jobs: [Job { name: name.clone(), input: input.clone() }] }) {
+        .Ok(.Results(all)) => match all[0] { .Ok(text) => .Ok(text.clone()), .Err(_) => .Err(c.no(502)) },
+        .Ok(_) => .Err(c.no(500)),
+        .Err(s) => .Err(s),
+    }
+}
+
+priv fn Call.wait(mut c: Call, move w: Wait) -> Result<Waited, Stop> {
+    if c.at < c.waited.len() {
+        let got = c.waited[c.at].clone()
+        c.at += 1
+        return match got {
+            .Done | .Results(_) => .Ok(got),
+            .TimedOut => .Err(c.no(504)),
+            .Changed => .Err(c.no(500)),
+            .Refused | .Gone | .Parked => .Err(c.no(503)),
+        }
+    }
+    c.ask = .Some(w)
+    .Err(c.no(503))
+}
+
+/// A header of the reply.
+pub fn Call.put(mut c: Call, name: str, value: str) {
+    let r = http.HeaderBuf.new()
+    if r.push(name, value) { c.lines.push(r.as_str()) }
+}
+
+/// A cookie of the reply. It is `HttpOnly`, `Secure` and `SameSite=Lax` unless `options` say otherwise.
+pub fn Call.put_cookie(mut c: Call, name: str, value: str, options: http.CookieOptions = http.CookieOptions {}) {
+    if http.Cookie.format(name, value, options) is .Some(line) { c.put("Set-Cookie", line) }
+}
+
+/// Answers with any reply, such as one of `http.serve_file`.
+pub fn Call.send(mut c: Call, move reply: http.Response) -> Result<(), Stop> {
+    c.reply = .Some(reply)
+    .Ok(())
+}
+/// 200 with text.
+pub fn Call.text(mut c: Call, move text: str) -> Result<(), Stop> { c.send(http.Response.text(200, text)) }
+/// 200 with a page. Escape what comes from others, for example with Blood's `html`.
+pub fn Call.html(mut c: Call, move page: str) -> Result<(), Stop> {
+    c.send(http.Response.text(200, page).with_content_type("text/html; charset=utf-8"))
+}
+/// 200 with a value as JSON.
+pub fn Call.json<T: std.Json>(mut c: Call, value: T) -> Result<(), Stop> { c.send(http.Response.json(200, value)) }
+/// 201 with a value as JSON.
+pub fn Call.created<T: std.Json>(mut c: Call, value: T) -> Result<(), Stop> { c.send(http.Response.json(201, value)) }
+/// 204, nothing to say.
+pub fn Call.done(mut c: Call) -> Result<(), Stop> { c.send(http.Response.no_content()) }
+/// 303: the browser goes on to another page.
+pub fn Call.go(mut c: Call, to: str) -> Result<(), Stop> {
+    c.put("Location", to)
+    c.send(http.Response.empty(303))
+}
+
+/// A status to stop with: `return .Err(c.no(403))`.
+pub fn Call.no(_c: Call, status: u16) -> Stop { Stop { status } }
+
+/// The value, or 404: `let note = c.found(notes.get(id))?`.
+pub fn Call.found<T>(c: Call, move value: Option<T>) -> Result<T, Stop> {
+    match move value { .Some(v) => .Ok(v), .None => .Err(c.no(404)) }
+}
+
+priv struct NoSlot {}
+
+/// The place of `{name}` among the parameters of a pattern.
+priv fn slot_of(pattern: str, name: str) -> u64 fails { NoSlot } {
+    let b: [u8] = pattern
+    let n: [u8] = name
+    let slot: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '{' || b[i] == '*' {
+            let from = if b[i] == '{' && i + 1 < b.len && b[i + 1] == '*' { i + 2 } else { i + 1 }
+            let end = from
+            while end < b.len && b[end] != '}' && b[end] != '/' { end += 1 }
+            if same(b[from..end], n) { return slot }
+            slot += 1
+            i = end
+        }
+        i += 1
+    }
+    fail NoSlot {}
+}
+
+priv fn found_in(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..pairs.len() { if pairs[i].0 == name { return .Some(pairs[i].1.clone()) } }
+    .None
+}

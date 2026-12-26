@@ -1,0 +1,60 @@
+/// The short way to serve an app.
+namespace exudate
+
+/// What nearly every app provides: the host, what layers know about a request, and no log. An app that
+/// logs lists `std.sys.Host`, `exudate.Visit.Live` and `exudate.Session.Live` itself, with `log.Stderr`.
+pub bundle Usual = { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live }
+
+pub struct RunConfig {
+    pub port: u16 = 8080,
+    /// Listen on all addresses instead of this computer only. There is no TLS: do it only behind a proxy
+    /// or in a container.
+    pub everywhere: bool = false,
+    pub requests: RequestsConfig = RequestsConfig {},
+    pub serve: ServeConfig = ServeConfig {},
+    /// For [[run_and_work]].
+    pub workers: WorkersConfig = WorkersConfig {},
+}
+
+/// Serves the app around it, with [[Problems]] and [[Requests]] around everything: readable errors,
+/// request ids and security headers. Leave those two out of `provide` then.
+///
+///     exudate.run(port: 9000)?
+///
+/// A server that cannot start says why to `std.Log`, and in the message of the error.
+pub fn run(cfg: RunConfig = RunConfig {}) needs { http.App, Visit, Waits, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ServeError } {
+    let listener = cfg.door()?
+    defer std.sys.Net.close_quiet(move listener)
+    let done = try {
+        provide { Problems, Requests(cfg.requests.clone()) } { serve_listener(listener, http.ServeOptions {}, cfg.serve) }
+    } catch { std.os.Errno { .. } => .Err(ServeError { message: "no random bytes" }) }
+    said(move done)?
+}
+
+/// Like [[run]], with threads beside it for [[work]]. List `std.tasks.PoolTasks` and your [[Worker]] too.
+pub fn run_and_work(cfg: RunConfig = RunConfig {}) needs { http.App, Visit, Waits, Worker, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ServeError } {
+    let listener = cfg.door()?
+    defer std.sys.Net.close_quiet(move listener)
+    let done = try {
+        provide { Problems, Requests(cfg.requests.clone()) } { serve_with_workers(listener, http.ServeOptions {}, cfg.serve, cfg.workers, { _ => false }) }
+    } catch { std.os.Errno { .. } => .Err(ServeError { message: "no random bytes" }) }
+    said(move done)?
+}
+
+priv fn RunConfig.door(c: RunConfig) -> std.os.Fd needs { std.sys.Net, std.Log } fails { ServeError } {
+    let door: Result<std.os.Fd, ServeError> = try {
+        .Ok(if c.everywhere { http.listen_on(http.ANY_ADDR, c.port)? } else { http.listen(c.port)? })
+    } catch { e => .Err(ServeError { message: "port ${c.port}: $e" }) }
+    said(move door)?
+}
+
+/// Hands on the result, and says to `std.Log` what went wrong.
+priv fn said<T>(move r: Result<T, ServeError>) -> T needs { std.Log } fails { ServeError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.Log.error("cannot serve: ${e.message}")
+            fail e
+        }
+    }
+}

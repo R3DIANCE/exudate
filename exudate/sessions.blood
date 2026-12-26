@@ -24,54 +24,45 @@ pub struct SessionState {
     pub destroyed: bool = false,
 }
 
+pub fn SessionState.get(s: SessionState, key: str) -> Option<str> {
+    for i in 0..s.values.len() { if s.values[i].key == key { return .Some(s.values[i].value.clone()) } }
+    .None
+}
+pub fn SessionState.set(mut s: SessionState, key: str, value: str) {
+    s.changed = true
+    s.destroyed = false
+    for i in 0..s.values.len() {
+        if s.values[i].key == key {
+            s.values[i].value = value.clone()
+            return
+        }
+    }
+    s.values.push(exudate.kit.SessionValue { key: key.clone(), value: value.clone() })
+}
+pub fn SessionState.take(mut s: SessionState, key: str) -> Option<str> {
+    let gone = s.get(key)
+    if gone is .Some(_) {
+        s.changed = true
+        s.values.retain({ v => v.key != key })
+    }
+    gone
+}
+pub fn SessionState.renew(mut s: SessionState) {
+    s.renew = true
+    s.changed = true
+}
+pub fn SessionState.destroy(mut s: SessionState) {
+    s.values = []
+    s.destroyed = true
+}
+
 pub layer Session.Live: Session {
     let now: std.sync.Mutex<SessionState> = std.sync.Mutex.new<SessionState>(SessionState {})
-    fn get(key: str) -> Option<str> {
-        now.with { s =>
-            let found: Option<str> = .None
-            for i in 0..s.values.len() { if s.values[i].key == key { found = .Some(s.values[i].value.clone()) } }
-            found
-        }
-    }
-    fn set(key: str, value: str) {
-        now.with { mut s =>
-            let at: Option<u64> = .None
-            for i in 0..s.values.len() { if s.values[i].key == key { at = .Some(i) } }
-            match at {
-                .Some(i) => { s.values[i] = exudate.kit.SessionValue { key: key.clone(), value: value.clone() } }
-                .None => s.values.push(exudate.kit.SessionValue { key: key.clone(), value: value.clone() }),
-            }
-            s.changed = true
-            s.destroyed = false
-        }
-    }
-    fn take(key: str) -> Option<str> {
-        now.with { mut s =>
-            let at: Option<u64> = .None
-            for i in 0..s.values.len() { if s.values[i].key == key { at = .Some(i) } }
-            match at {
-                .Some(i) => {
-                    s.changed = true
-                    let gone = s.values[i].value.clone()
-                    s.values.retain({ v => v.key != key })
-                    .Some(gone)
-                }
-                .None => .None,
-            }
-        }
-    }
-    fn renew() {
-        now.with { mut s =>
-            s.renew = true
-            s.changed = true
-        }
-    }
-    fn destroy() {
-        now.with { mut s =>
-            s.values = []
-            s.destroyed = true
-        }
-    }
+    fn get(key: str) -> Option<str> { now.with { s => s.get(key) } }
+    fn set(key: str, value: str) { now.with { mut s => s.set(key, value) } }
+    fn take(key: str) -> Option<str> { now.with { mut s => s.take(key) } }
+    fn renew() { now.with { mut s => s.renew() } }
+    fn destroy() { now.with { mut s => s.destroy() } }
     fn swap(move state: SessionState) -> SessionState { now.with { mut s => std.mem.replace(mut s, move state) } }
 }
 
@@ -115,35 +106,70 @@ priv fn SessionsConfig.expires(c: SessionsConfig, started: u64, now: u64) -> u64
 pub layer Sessions(move cfg: SessionsConfig): http.App needs { http.App, Session, Waits, exudate.kit.SessionStore, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
-        let now = now_secs()
-        let id = http.Cookie.get(req.header("Cookie") ?? "", cfg.cookie) ?? ""
-        let key = if id.len() == 43 { session_key(id) } else { "" }
-        let state = SessionState { started: now }
-        let saved: u64 = 0
-        let known = false
-        if key.len() > 0 {
-            let loaded = exudate.kit.SessionStore.load(key, now) catch { _ => return problem(503, "Sessions are not available.") }
-            if loaded is .Some(record) {
-                if now < cfg.expires(record.started, record.saved) {
-                    state = SessionState { values: record.values.clone(), started: record.started }
-                    saved = record.saved
-                    known = true
-                }
+    fn handle(mut req: http.Request) -> http.Response { in_session(cfg, mut req) }
+}
+
+/// Sessions in the memory of this process, up to 10,000 of them, with the settings of [[SessionsConfig]].
+/// For other settings, or for a store that survives a restart, list [[Sessions]] and a store yourself.
+pub bundle SessionsInMemory = { exudate.MemorySessions.Usual, exudate.Sessions.Usual }
+
+pub layer Sessions.Usual: http.App needs { http.App, Session, Waits, exudate.kit.SessionStore, std.sys.Clock, std.sys.Random } {
+    let cfg: SessionsConfig = SessionsConfig {}
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { in_session(cfg, mut req) }
+}
+
+/// [[MemorySessions]] with room for 10,000. Without random bytes at the start it stores nothing, and
+/// requests with a session get 503.
+pub layer MemorySessions.Usual: exudate.kit.SessionStore needs { std.sys.Random } {
+    let room: std.sync.Mutex<SessionRoom> = session_room()
+    fn load(key: str, now: u64) -> Option<exudate.kit.SessionRecord> fails { exudate.kit.StoreFailed } { room.with { mut r => r.kept.get(key, now) } }
+    fn save(key: str, move record: exudate.kit.SessionRecord, expires: u64, now: u64) fails { exudate.kit.StoreFailed } {
+        if room.with({ r => r.closed }) { fail exudate.kit.StoreFailed { reason: "no random bytes" } }
+        room.with { mut r => { let _ = if expires > now { r.kept.put(key, move record, expires) } else { r.kept.remove(key) } } }
+    }
+    fn drop(key: str) fails { exudate.kit.StoreFailed } { room.with { mut r => { let _ = r.kept.remove(key) } } }
+}
+
+priv struct SessionRoom { kept: exudate.kit.Cache<exudate.kit.SessionRecord>, closed: bool }
+
+priv fn session_room() -> std.sync.Mutex<SessionRoom> needs { std.sys.Random } {
+    let closed = false
+    let key = std.crypto.SipKey.random() catch { _ => {
+        closed = true
+        NO_KEY
+    } }
+    std.sync.Mutex.new<SessionRoom>(SessionRoom { kept: exudate.kit.Cache.new<exudate.kit.SessionRecord>(10_000, key), closed })
+}
+
+priv fn in_session(cfg: SessionsConfig, mut req: http.Request) -> http.Response needs { http.App, Session, Waits, exudate.kit.SessionStore, std.sys.Clock, std.sys.Random } {
+    if !cfg.paths.cover(req.path()) { return http.App.handle(mut req) }
+    let now = now_secs()
+    let id = http.Cookie.get(req.header("Cookie") ?? "", cfg.cookie) ?? ""
+    let key = if id.len() == 43 { session_key(id) } else { "" }
+    let state = SessionState { started: now }
+    let saved: u64 = 0
+    let known = false
+    if key.len() > 0 {
+        let loaded = exudate.kit.SessionStore.load(key, now) catch { _ => return problem(503, "Sessions are not available.") }
+        if loaded is .Some(record) {
+            if now < cfg.expires(record.started, record.saved) {
+                state = SessionState { values: record.values.clone(), started: record.started }
+                saved = record.saved
+                known = true
             }
         }
-        let _ = Session.swap(move state)
-        let r = http.App.handle(mut req)
-        let after = Session.swap(SessionState {})
-        if Waits.parked() { return r }
-        let line = keep(cfg, move after, id, key, saved, known, now) catch { _ => return problem(503, "The session could not be stored.") }
-        if line is .Some(cookie) {
-            put(mut r, "Set-Cookie", cookie)
-            if r.header("Cache-Control") is .None { put(mut r, "Cache-Control", "private, no-store") }
-        }
-        r
     }
+    let _ = Session.swap(move state)
+    let r = http.App.handle(mut req)
+    let after = Session.swap(SessionState {})
+    if Waits.parked() { return r }
+    let line = keep(cfg, move after, id, key, saved, known, now) catch { _ => return problem(503, "The session could not be stored.") }
+    if line is .Some(cookie) {
+        put(mut r, "Set-Cookie", cookie)
+        if r.header("Cache-Control") is .None { put(mut r, "Cache-Control", "private, no-store") }
+    }
+    r
 }
 
 priv fn session_key(id: str) -> str { std.enc.hex_32(std.crypto.sha256(id)) }

@@ -91,6 +91,14 @@ pub struct KeysConfig {
     pub paths: Paths = Paths {},
 }
 
+/// Keys and whose they are, for [[Keys]]: `exudate.keys([("ada", ada_key)])`. A key belongs into the
+/// environment or a file, not into the program.
+pub fn keys(owners: Vec<(str, str)>) -> exudate.kit.ApiKeys {
+    let all = exudate.kit.ApiKeys.new()
+    for i in 0..owners.len() { all.add(exudate.kit.ApiKeys.hash(owners[i].1), exudate.kit.KeyInfo { owner: owners[i].0.clone() }) }
+    all
+}
+
 /// API keys. Only their hashes are in memory, see `exudate.kit.ApiKeys`.
 pub layer Keys(move keys: exudate.kit.ApiKeys, move cfg: KeysConfig): http.App needs { http.App, Visit, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }

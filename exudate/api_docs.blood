@@ -5,8 +5,9 @@ pub struct ApiDocsConfig {
     pub title: str,
     pub version: str = "1.0.0",
     pub summary: str = "",
-    /// From `Notes.Http.contract()`.
-    pub contracts: Vec<http.ApiContract>,
+    /// From `Notes.Http.contract()`. Empty for the routes the app itself lists: their methods, paths and
+    /// what stands in the paths, but no bodies, because a function does not say what it reads.
+    pub contracts: Vec<http.ApiContract> = [],
     pub json: str = "/openapi.json",
     /// A page to read. It loads nothing from elsewhere.
     pub page: str = "/docs",
@@ -16,9 +17,10 @@ pub struct ApiDocsConfig {
 
 /// Serves the description of the API. All three are written once, at the start.
 pub layer ApiDocs(move cfg: ApiDocsConfig): http.App needs { http.App } {
-    let doc: str = openapi(cfg)
-    let page: str = docs_page(cfg)
-    let text: str = docs_text(cfg)
+    let full: ApiDocsConfig = with_contracts(cfg)
+    let doc: str = openapi(full)
+    let page: str = docs_page(full)
+    let text: str = docs_text(full)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         if req.method() == .Get || req.method() == .Head {
@@ -30,6 +32,37 @@ pub layer ApiDocs(move cfg: ApiDocsConfig): http.App needs { http.App } {
         }
         http.App.handle(mut req)
     }
+}
+
+priv fn with_contracts(cfg: ApiDocsConfig) -> ApiDocsConfig needs { http.App } {
+    if cfg.contracts.len() > 0 { return cfg.clone() }
+    let listed = try { listed_routes(http.compile_app()?) } catch { _ => [] }
+    ApiDocsConfig { contracts: [http.ApiContract { name: cfg.title.clone(), prefix: "", summary: "", endpoints: move listed }], ..cfg.clone() }
+}
+
+/// The routes of a router. It tells the paths by themselves, and the methods only when asked for one.
+priv fn listed_routes(router: http.Router) -> Vec<http.EndpointContract> {
+    let out: Vec<http.EndpointContract> = []
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    for i in 0..router.len() {
+        let id = i.to_u32()
+        let .Some(shown) = router.route_pattern(id) else { continue }
+        let path = shown.to_owned()
+        let params: Vec<http.ParamContract> = []
+        let example = path.clone()
+        for slot in 0..16u64 {
+            let name = router.param_name(i, slot)
+            if name.len() == 0 { break }
+            for hole in ["{$name...}", "{*$name}", "*$name", "{$name}"] { example = example.replace(hole, "x") }
+            params.push(http.ParamContract { name: name.clone(), wire_name: name, location: .Path, type_name: "str", required: true })
+        }
+        for method in [http.Method.Get, .Post, .Put, .Patch, .Delete, .Query] {
+            if router.match_bytes(method, example, mut spans) is .Found { index, .. } && index == i {
+                out.push(http.EndpointContract { operation: "${std.text.ascii_lower_str(http.method_name(method))} $path", method, path: path.clone(), summary: "", status: 200, params: params.clone(), response_type: "", errors: [] })
+            }
+        }
+    }
+    out
 }
 
 /// An OpenAPI 3.1 document: paths, methods, parameters with their types, bodies, results and errors.
@@ -161,7 +194,7 @@ priv fn docs_page(cfg: ApiDocsConfig) -> str {
             if e.summary.len() > 0 { push_tag(mut out, "p", e.summary) }
             out.push("<ul>")
             for p in e.params { push_tag(mut out, "li", "${p.wire_name}: ${p.type_name}${if p.required { "" } else { ", optional" }}") }
-            push_tag(mut out, "li", "${e.status} ${e.response_type}")
+            push_tag(mut out, "li", "${e.status} ${e.response_type}".trim())
             for x in e.errors { push_tag(mut out, "li", "fails with $x") }
             out.push("</ul>")
         }
@@ -186,7 +219,7 @@ priv fn docs_text(cfg: ApiDocsConfig) -> str {
             out.push("- `${http.method_name(e.method)} ${e.path}`")
             if e.summary.len() > 0 { out.push(" ${e.summary}") }
             if takes.len() > 0 { out.push(" Takes ${std.text.join(takes, ", ")}.") }
-            out.push(" Answers ${e.status} ${e.response_type}.\n")
+            out.push(" Answers ${"${e.status} ${e.response_type}".trim()}.\n")
         }
     }
     out
