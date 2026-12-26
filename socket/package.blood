@@ -3,7 +3,7 @@
 /// TLS ends at your proxy.
 Package {
     name: "exudate.socket"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Env, .Stdio]
     deps: [

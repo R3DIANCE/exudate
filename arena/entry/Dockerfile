@@ -8,7 +8,7 @@ RUN curl -fsSL --retry 5 -o /tmp/blood.tar.gz \
     && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz \
     && ln -s "$(find /opt/blood -type f -name blood | head -1)" /usr/local/bin/blood
 # The commit of exudate that is measured. Its server is bench/arena.
-ARG EXUDATE=v0.2.0
+ARG EXUDATE=v0.3.0
 RUN git clone -q https://github.com/R3DIANCE/exudate.git /src && git -C /src checkout -q "$EXUDATE"
 WORKDIR /src
 RUN blood pkg fetch && blood build arena.main --release $(cat bench/arena/flags 2>/dev/null) -o /server

@@ -43,8 +43,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.2.0", path: "kit" } }
+        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.3.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate.kit", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.3.0", path: "kit" } }
     ]
     grants: [
         Grant { via: ["exudate", "schedule"], caps: [.Clock] }
@@ -57,7 +57,7 @@ Package {
 Then run `blood pkg lock` and `blood run main`. Or let Blood write the lines; it lists the `grants` to add before it changes anything:
 
 ```sh
-blood pkg add github:R3DIANCE/exudate@v0.2.0 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:R3DIANCE/exudate@v0.3.0 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 ## A small API
@@ -176,7 +176,7 @@ Blood cannot pause a function. So after a wait the handler **runs again from the
 
 At most 10,000 requests wait at once, each for 30 seconds; beyond that the client gets 503 or 504. When a client leaves, its wait ends. `ServeConfig` changes the limits.
 
-On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which: provide `log.Stderr` of Blood's `log` package in place of `std.Log.Null` to see it. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off, which was 10% faster for replies of 68 KB and slower for small ones.
+On Linux the server uses io_uring where the system allows it, and epoll elsewhere. It tells `std.Log` which: provide `log.Stderr` of Blood's `log` package in place of `std.Log.Null` to see it. Docker's default rules forbid io_uring: run with `--security-opt seccomp=unconfined`, or with a profile that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, and with `--ulimit memlock=-1` if memory for it is refused. `ServeConfig { system: .Poll }` turns it off.
 
 ## Packages
 

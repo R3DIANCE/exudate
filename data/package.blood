@@ -3,7 +3,7 @@
 /// exudate or without it.
 Package {
     name: "exudate.data"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock]
     test_caps: [.Fs, .Stdio]
     deps: [
