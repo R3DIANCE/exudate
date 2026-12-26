@@ -1,0 +1,135 @@
+namespace exudate.kit_tests
+
+fn roundtrip(text: [u8]) -> Result<str, u64> {
+    try {
+        let d = std.json.decode_bytes<exudate.kit.Json>(text)?
+        .Ok(std.json.encode(d))
+    } catch { e => .Err(e.at) }
+}
+
+fn by_std(text: [u8]) -> Result<str, u64> {
+    try {
+        let v = std.json.decode_bytes<std.json.Value>(text)?
+        .Ok(std.json.encode(v))
+    } catch { e => .Err(e.at) }
+}
+
+test "Json accepts and writes what std.json.Value does" {
+    let deep = "${"[".repeat(128)}${"]".repeat(128)}"
+    for t in [
+        "{}", "[]", " [ ] ", "{ }", "null", "true", "false", "0", "-0", "-1.50e+07", "1E400", "123456789012345678901234567890", "\"\"",
+        "[1,2,{\"a\":[],\"\":{}}]", "{\"a\":1,\"a\":2}", "[\"\\u0000\\n\\/\\\\\\\"\\u00e9\\u20ac\\ud83d\\ude80\"]", "[\"\\ud83d\",\"\\ude80\",\"\\ud83dx\",\"\\ud83d\\u0041\"]",
+        "\"\u{7f}é€🚀\"", deep, "[$deep]", "{\"a\":$deep}",
+        "", " ", "[", "]", "{", "[1", "[1,", "[1,]", "[,1]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{1:1}", "01", "-", "+1", "1.", ".5", "1e", "1e+", "tru", "truex", "nul", "nan",
+        "[1 2]", "{\"a\" 1}", "\"", "\"\\\"", "\"\\x\"", "\"\\u12\"", "\"\\u12g4\"", "\"a\nb\"", "1 2", "[] []", "{\"a\":1]", "[1}", "\u{feff}1",
+    ] {
+        let ours = roundtrip(t)
+        let std = by_std(t)
+        assert ours.is_ok() == std.is_ok()
+        if std is .Ok(want) { assert ours == Result<str, u64>.Ok(want) }
+    }
+    // Broken UTF-8 is refused, in a key and in a value.
+    let bad: Vec<Vec<u8>> = [[34, 0xff, 34], [34, 0xc0, 0x80, 34], [34, 0xed, 0xa0, 0x80, 34], [123, 34, 0xe2, 0x82, 34, 58, 49, 125], [34, 92, 110, 0xe2, 0x82, 34]]
+    for b in bad {
+        assert roundtrip(b.view_of()).is_err()
+        assert by_std(b.view_of()).is_err()
+    }
+}
+
+/// Grows a document at random, then damages some of them.
+fn some_json(mut r: std.rand.Rng, depth: u64) -> str {
+    match r.below(if depth > 5 { 6 } else { 9 }) {
+        0 => "null",
+        1 => if r.below(2) == 0 { "true" } else { "false" },
+        2 => "${r.below(1_000_000)}",
+        3 => "-${r.below(100)}.${r.below(1_000)}e-${r.below(9)}",
+        4 | 5 => {
+            let parts: Vec<str> = ["a", "key", "\\n", "\\u00fc", "\\ud83d\\ude80", "\\ud83d", "é", "🚀", "a longer piece of text without anything in it", " ", "\\\"", "\\/", "\u{7f}"]
+            let s = "\""
+            for _ in 0..r.below(5) { s.push(parts[r.below(parts.len())]) }
+            s.push("\"")
+            s
+        }
+        6 | 7 => {
+            let s = "["
+            for i in 0..r.below(6) {
+                if i > 0 { s.push(if r.below(4) == 0 { " ,\n" } else { "," }) }
+                s.push(some_json(mut r, depth + 1))
+            }
+            s.push("]")
+            s
+        }
+        _ => {
+            let s = "{"
+            for i in 0..r.below(6) {
+                if i > 0 { s.push(",") }
+                s.push("\"k${r.below(4)}\\t\" : ")
+                s.push(some_json(mut r, depth + 1))
+            }
+            s.push("}")
+            s
+        }
+    }
+}
+
+test "Json agrees with std.json.Value on random and damaged documents" {
+    let r = std.rand.seeded(11)
+    let accepted: u64 = 0
+    for _ in 0..20_000 {
+        let text = std.bytes.of_str(some_json(mut r, 0))
+        for _ in 0..r.below(3) {
+            if text.len() == 0 { break }
+            let at = r.below(text.len())
+            match r.below(4) {
+                0 => { let _ = text.try_remove(at) }
+                1 => text[at] = r.below(256).to_u8(),
+                2 => text[at] = ("\"\\[]{},:0e-u").byte(r.below(12)),
+                _ => text.truncate(at),
+            }
+        }
+        let ours = roundtrip(text.view_of())
+        let std = by_std(text.view_of())
+        assert ours.is_ok() == std.is_ok()
+        if std is .Ok(want) {
+            assert ours == Result<str, u64>.Ok(want)
+            accepted += 1
+        }
+    }
+    assert accepted > 8_000 && accepted < 19_000
+}
+
+test "Json can be read and changed" {
+    let d = std.json.decode<exudate.kit.Json>("{\"name\":\"Zo\\u00eb\",\"n\":[1,2,3,4],\"ok\":true,\"x\":null,\"big\":12345678901234567890,\"p\":-1.5}")?
+    let root = d.root()
+    assert d.kind(root) == .Object && d.len(root) == 6 && d.key(root, 1) == .Some("n") && d.key(root, 6) is .None
+    let name = d.get(root, "name") ?? root
+    let n = d.get(root, "n") ?? root
+    assert d.as_text(name) == .Some("Zoë") && d.as_text(n) is .None && d.kind(n) == .Array && d.len(n) == 4
+    assert d.as_i64(d.item(n, 2) ?? root) == .Some(3) && d.item(n, 4) is .None && d.get(n, "a") is .None && d.get(root, "nam") is .None
+    assert d.as_bool(d.get(root, "ok") ?? root) == .Some(true) && d.kind(d.get(root, "x") ?? root) == .Null
+    let big = d.get(root, "big") ?? root
+    assert d.as_number(big) == .Some("12345678901234567890") && d.as_i64(big) is .None && d.as_f64(d.get(root, "p") ?? root) == .Some(-1.5)
+    d.reverse(n)
+    assert std.json.encode(d).contains("[4,3,2,1]")
+    d.rotate(n, 5)
+    assert std.json.encode(d).contains("[1,4,3,2]")
+    d.rotate(n, 4)
+    d.rotate(name, 4)
+    assert d.swap(n, 0, 3) && !d.swap(n, 0, 4)
+    assert std.json.encode(d).contains("[2,4,3,1]")
+    assert d.remove(n, 1) && !d.remove(n, 3) && d.remove(root, 4) && !d.remove(name, 0)
+    d.set_text(name, "a \"b\"\n")
+    d.set_i64(d.item(n, 0) ?? root, -7)
+    d.set_bool(d.get(root, "ok") ?? root, .None)
+    d.set_bool(d.get(root, "x") ?? root, .Some(false))
+    assert std.json.encode(d) == "{\"name\":\"a \\\"b\\\"\\n\",\"n\":[-7,3,1],\"ok\":null,\"x\":false,\"p\":-1.5}"
+}
+
+@derive(std.Json)
+struct Wrapped { before: u64, any: exudate.kit.Json, after: str }
+
+test "Json can be a field" {
+    let text = "{\"before\":1,\"any\":{\"a\":[\"\\u00e9\",2]},\"after\":\"x\"}"
+    let w = std.json.decode<Wrapped>(text)?
+    assert w.after == "x" && std.json.encode(w) == "{\"before\":1,\"any\":{\"a\":[\"é\",2]},\"after\":\"x\"}"
+}

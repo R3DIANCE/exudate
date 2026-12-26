@@ -1,0 +1,504 @@
+/// JSON of a shape the program does not know, to read, rearrange and send on.
+///
+/// `std.json.Value` keeps every text and every list in a memory block of its own. [[Json]] keeps one
+/// copy of the text and one small entry per value, so it reads and writes several times faster.
+/// What it accepts and what it writes is the same, byte for byte.
+///
+///     let doc = std.json.decode<exudate.kit.Json>("{\"tags\":[\"a\",\"b\"]}")?
+///     if doc.get(doc.root(), "tags") is .Some(tags) { doc.reverse(tags) }
+///     std.json.encode(doc)    // {"tags":["b","a"]}
+///
+/// It is a `std.Json` like any derived type: a handler can take it as its body and return it.
+namespace exudate.kit
+
+priv const JSON_NULL: u32 = 0
+priv const JSON_FALSE: u32 = 1
+priv const JSON_TRUE: u32 = 2
+priv const JSON_NUMBER: u32 = 3
+/// A text that is written as it was read, quotes included.
+priv const JSON_PLAIN: u32 = 4
+/// A text that had escapes. It is kept without them.
+priv const JSON_TEXT: u32 = 5
+priv const JSON_LIST: u32 = 6
+priv const JSON_OBJECT: u32 = 7
+
+/// Names a value in the [[Json]] it came from.
+@derive(Copy, Eq)
+pub struct JsonAt { priv n: u32 }
+
+/// A leaf lies at `off` in the text. A container has `len` children from `off` on in the list of
+/// children; those of an object are its keys and values in turn.
+@derive(Copy)
+priv struct JsonNode { kind: u32, off: u32, len: u32 }
+
+pub struct Json {
+    priv text: Vec<u8>,
+    priv nodes: Vec<JsonNode>,
+    priv kids: Vec<u32>,
+    /// Values were taken out, so not every node counts.
+    priv loose: bool = false,
+}
+
+@derive(Copy)
+priv struct JsonOpen { node: u32, first: u64 }
+
+pub fn Json.root(_d: Json) -> JsonAt { JsonAt { n: 0 } }
+
+pub fn Json.kind(d: Json, at: JsonAt) -> std.json.Kind {
+    match d.nodes[at.n.to_u64()].kind {
+        JSON_NULL => .Null, JSON_FALSE | JSON_TRUE => .Bool, JSON_NUMBER => .Number,
+        JSON_LIST => .Array, JSON_OBJECT => .Object, _ => .Str,
+    }
+}
+
+/// How many items a list has, or members an object. 0 for everything else.
+pub fn Json.len(d: Json, at: JsonAt) -> u64 {
+    let n = d.nodes[at.n.to_u64()]
+    match n.kind { JSON_LIST => n.len.to_u64(), JSON_OBJECT => n.len.to_u64() / 2, _ => 0 }
+}
+
+/// Item `i` of a list, or the value of member `i` of an object.
+pub fn Json.item(d: Json, at: JsonAt, i: u64) -> Option<JsonAt> {
+    if i >= d.len(at) { return .None }
+    let n = d.nodes[at.n.to_u64()]
+    let k = if n.kind == JSON_OBJECT { 2 * i + 1 } else { i }
+    .Some(JsonAt { n: d.kids[n.off.to_u64() + k] })
+}
+
+/// The key of member `i` of an object.
+pub fn Json.key(d: Json, at: JsonAt, i: u64) -> Option<str> {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind != JSON_OBJECT || i >= n.len.to_u64() / 2 { return .None }
+    d.as_text(JsonAt { n: d.kids[n.off.to_u64() + 2 * i] })
+}
+
+/// The member of an object with this key. The last one, if several have it.
+pub fn Json.get(d: Json, at: JsonAt, key: str) -> Option<JsonAt> {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind != JSON_OBJECT { return .None }
+    let i = n.len.to_u64()
+    while i > 0 {
+        i -= 2
+        let k = d.nodes[d.kids[n.off.to_u64() + i].to_u64()]
+        if k.len.to_u64() == key.len() && json_same(key, d.text[k.off.to_u64()..k.off.to_u64() + k.len.to_u64()]) {
+            return .Some(JsonAt { n: d.kids[n.off.to_u64() + i + 1] })
+        }
+    }
+    .None
+}
+
+priv fn Json.words(d: Json, n: JsonNode) -> str { std.text.from_utf8_lossy(d.text[n.off.to_u64()..n.off.to_u64() + n.len.to_u64()]) }
+
+pub fn Json.as_text(d: Json, at: JsonAt) -> Option<str> {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind == JSON_PLAIN || n.kind == JSON_TEXT { .Some(d.words(n)) } else { .None }
+}
+
+pub fn Json.as_bool(d: Json, at: JsonAt) -> Option<bool> {
+    match d.nodes[at.n.to_u64()].kind { JSON_TRUE => .Some(true), JSON_FALSE => .Some(false), _ => .None }
+}
+
+/// The number as it was written, with all its digits.
+pub fn Json.as_number(d: Json, at: JsonAt) -> Option<str> {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind == JSON_NUMBER { .Some(d.words(n)) } else { .None }
+}
+
+pub fn Json.as_i64(d: Json, at: JsonAt) -> Option<i64> {
+    match d.as_number(at) { .Some(s) => (try std.num.parse_i64(s)).ok(), .None => .None }
+}
+
+pub fn Json.as_f64(d: Json, at: JsonAt) -> Option<f64> {
+    match d.as_number(at) { .Some(s) => (try std.num.parse_f64(s)).ok(), .None => .None }
+}
+
+/// Reverses a list. Other values stay as they are, here and below.
+pub fn Json.reverse(mut d: Json, at: JsonAt) {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind == JSON_LIST { json_flip(mut d.kids, n.off.to_u64(), n.off.to_u64() + n.len.to_u64()) }
+}
+
+/// Moves the last `by` items of a list to its front.
+pub fn Json.rotate(mut d: Json, at: JsonAt, by: u64) {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind != JSON_LIST || n.len < 2 { return }
+    let from = n.off.to_u64()
+    let end = from + n.len.to_u64()
+    let cut = from + by % n.len.to_u64()
+    if cut == from { return }
+    json_flip(mut d.kids, from, end)
+    json_flip(mut d.kids, from, cut)
+    json_flip(mut d.kids, cut, end)
+}
+
+/// Swaps two items of a list. False when it has no such items.
+pub fn Json.swap(mut d: Json, at: JsonAt, a: u64, b: u64) -> bool {
+    let n = d.nodes[at.n.to_u64()]
+    if n.kind != JSON_LIST || std.num.max(a, b) >= n.len.to_u64() { return false }
+    let x = d.kids[n.off.to_u64() + a]
+    d.kids[n.off.to_u64() + a] = d.kids[n.off.to_u64() + b]
+    d.kids[n.off.to_u64() + b] = x
+    true
+}
+
+/// Takes item `i` out of a list, or member `i` out of an object. False when there is none.
+pub fn Json.remove(mut d: Json, at: JsonAt, i: u64) -> bool {
+    if i >= d.len(at) { return false }
+    let n = d.nodes[at.n.to_u64()]
+    let width: u64 = if n.kind == JSON_OBJECT { 2 } else { 1 }
+    let end = n.off.to_u64() + n.len.to_u64()
+    for k in n.off.to_u64() + i * width + width..end { d.kids[k - width] = d.kids[k] }
+    d.nodes[at.n.to_u64()].len = n.len - width.to_u32()
+    d.loose = true
+    true
+}
+
+/// Puts a text in place of a value.
+pub fn Json.set_text(mut d: Json, at: JsonAt, text: str) {
+    let off = d.text.len()
+    d.text.push_bytes(text)
+    d.nodes[at.n.to_u64()] = JsonNode { kind: JSON_TEXT, off: off.to_u32(), len: text.len().to_u32() }
+    d.loose = true
+}
+
+/// Puts a whole number in place of a value.
+pub fn Json.set_i64(mut d: Json, at: JsonAt, n: i64) {
+    let off = d.text.len()
+    let digits = "$n"
+    d.text.push_bytes(digits)
+    d.nodes[at.n.to_u64()] = JsonNode { kind: JSON_NUMBER, off: off.to_u32(), len: digits.len().to_u32() }
+    d.loose = true
+}
+
+/// Puts `true`, `false` or `null` in place of a value.
+pub fn Json.set_bool(mut d: Json, at: JsonAt, b: Option<bool>) {
+    let kind = match b { .Some(true) => JSON_TRUE, .Some(false) => JSON_FALSE, .None => JSON_NULL }
+    d.nodes[at.n.to_u64()] = JsonNode { kind, off: 0, len: 0 }
+    d.loose = true
+}
+
+@inline
+priv fn json_same(a: [u8], b: [u8]) -> bool { a == b }
+
+priv fn json_flip(mut kids: Vec<u32>, from: u64, to: u64) {
+    let a = from
+    let b = to
+    while a + 1 < b {
+        b -= 1
+        let x = kids[a]
+        kids[a] = kids[b]
+        kids[b] = x
+        a += 1
+    }
+}
+
+// --- reading ---
+
+priv fn json_bad(bytes: [u8], at: u64, expected: str) -> std.json.Bad {
+    let found: std.json.Token = if at >= bytes.len() { .End } else {
+        match bytes[at] {
+            '{' => .Open, '}' => .Close, '[' => .OpenList, ']' => .CloseList, ',' => .Comma, ':' => .Colon, '"' => .Str,
+            't' => .True, 'f' => .False, 'n' => .Null,
+            c => if c == '-' || c >= '0' && c <= '9' { .Number } else { .Other },
+        }
+    }
+    std.json.Bad { at, field: .None, expected: expected.clone(), found }
+}
+
+@inline
+priv fn json_blank(bytes: [u8], from: u64) -> u64 {
+    if from < bytes.len() && bytes[from] > ' ' { from } else { std.json.skip_ws(bytes, from) }
+}
+
+@inline
+priv fn json_digits(bytes: [u8], from: u64) -> u64 {
+    let p = from
+    while p < bytes.len() && bytes[p] >= '0' && bytes[p] <= '9' { p += 1 }
+    p
+}
+
+/// The end of the number at `p`.
+priv fn json_number(bytes: [u8], p: u64) -> u64 fails { std.json.Bad } {
+    let from = if bytes[p] == '-' { p + 1 } else { p }
+    let q = json_digits(bytes, from)
+    if q == from || bytes[from] == '0' && q > from + 1 { fail json_bad(bytes, p, "a JSON value") }
+    if q < bytes.len() && bytes[q] == '.' {
+        let r = json_digits(bytes, q + 1)
+        if r == q + 1 { fail json_bad(bytes, p, "a JSON value") }
+        q = r
+    }
+    if q < bytes.len() && bytes[q] | 0x20 == 'e' {
+        q += 1
+        if q < bytes.len() && (bytes[q] == '+' || bytes[q] == '-') { q += 1 }
+        let r = json_digits(bytes, q)
+        if r == q { fail json_bad(bytes, p, "a JSON value") }
+        q = r
+    }
+    q
+}
+
+/// The closing quote of the text whose escape at `p` was found first.
+priv fn json_escaped(bytes: [u8], open: u64, first: u64) -> u64 fails { std.json.Bad } {
+    let p = first
+    while p < bytes.len() {
+        let c = bytes[p]
+        if c == '"' { return p }
+        if c != '\\' || p + 1 >= bytes.len() { break }
+        match bytes[p + 1] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => p += 2,
+            'u' => {
+                if json_hex(bytes, p + 2) is .None { fail json_bad(bytes, open, "str") }
+                p += 6
+            }
+            _ => fail json_bad(bytes, open, "str"),
+        }
+        p = std.json.find_escape(bytes, p)
+    }
+    fail json_bad(bytes, open, "str")
+}
+
+priv fn json_hex(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    let x: u32 = 0
+    for i in at..at + 4 {
+        let c = bytes[i]
+        let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if (c | 0x20) >= 'a' && (c | 0x20) <= 'f' { (c | 0x20) - 'a' + 10 } else { return .None }
+        x = x << 4 | digit.to_u32()
+    }
+    .Some(x)
+}
+
+/// Takes the escapes out of a text where it stands, and returns its new length. It never grows.
+priv fn json_unescape(mut text: Vec<u8>, off: u64, len: u64) -> u64 {
+    let r = off
+    let w = off
+    let end = off + len
+    while r < end {
+        let c = text[r]
+        if c != '\\' {
+            text[w] = c
+            r += 1
+            w += 1
+            continue
+        }
+        let e = text[r + 1]
+        if e != 'u' {
+            text[w] = match e { 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, other => other }
+            r += 2
+            w += 1
+            continue
+        }
+        let code = json_hex(text.view_of(), r + 2) ?? 0xfffd
+        r += 6
+        if code >= 0xd800 && code < 0xdc00 && r + 6 <= end && text[r] == '\\' && text[r + 1] == 'u' {
+            let low = json_hex(text.view_of(), r + 2) ?? 0
+            if low >= 0xdc00 && low < 0xe000 {
+                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                r += 6
+            }
+        }
+        // Half a pair stands for nothing.
+        if code >= 0xd800 && code < 0xe000 { code = 0xfffd }
+        if code < 0x80 {
+            text[w] = code.to_u8()
+            w += 1
+        } else if code < 0x800 {
+            text[w] = (0xc0 | code >> 6).to_u8()
+            text[w + 1] = (0x80 | code & 0x3f).to_u8()
+            w += 2
+        } else if code < 0x10000 {
+            text[w] = (0xe0 | code >> 12).to_u8()
+            text[w + 1] = (0x80 | code >> 6 & 0x3f).to_u8()
+            text[w + 2] = (0x80 | code & 0x3f).to_u8()
+            w += 3
+        } else {
+            text[w] = (0xf0 | code >> 18).to_u8()
+            text[w + 1] = (0x80 | code >> 12 & 0x3f).to_u8()
+            text[w + 2] = (0x80 | code >> 6 & 0x3f).to_u8()
+            text[w + 3] = (0x80 | code & 0x3f).to_u8()
+            w += 4
+        }
+    }
+    w - off
+}
+
+priv fn json_read(bytes: [u8], mut at: u64, depth: u64) -> Json fails { std.json.Bad } {
+    let start = json_blank(bytes, at)
+    // Entries hold 32-bit places.
+    if bytes.len() - std.num.min(start, bytes.len()) > 0x7fff_ffff { fail json_bad(bytes, start, "less than 2 GiB of JSON") }
+    let room = (bytes.len() - std.num.min(start, bytes.len())) / 12 + 4
+    let nodes: Vec<JsonNode> = Vec.with_capacity<JsonNode>(room)
+    let kids: Vec<u32> = Vec.with_capacity<u32>(room)
+    // Children of containers that are not closed yet.
+    let waiting: Vec<u32> = []
+    let open: Vec<JsonOpen> = []
+    let escaped: Vec<u32> = []
+    let p = start
+    let is_key = false
+    while true {
+        if p >= bytes.len() { fail json_bad(bytes, p, "a JSON value") }
+        let c = bytes[p]
+        let me = nodes.len().to_u32()
+        if c == '"' {
+            let stop = std.json.find_escape(bytes, p + 1)
+            let kind = JSON_PLAIN
+            if stop >= bytes.len() || bytes[stop] != '"' {
+                stop = json_escaped(bytes, p, stop)?
+                kind = JSON_TEXT
+                escaped.push(me)
+            }
+            nodes.push(JsonNode { kind, off: (p + 1 - start).to_u32(), len: (stop - p - 1).to_u32() })
+            p = stop + 1
+            if is_key {
+                p = json_blank(bytes, p)
+                if p >= bytes.len() || bytes[p] != ':' { fail json_bad(bytes, p, "`:`") }
+                waiting.push(me)
+                is_key = false
+                p = json_blank(bytes, p + 1)
+                continue
+            }
+        } else if is_key {
+            fail json_bad(bytes, p, "str")
+        } else if c == '{' || c == '[' {
+            if depth + open.len() >= std.json.MAX_DEPTH { fail json_bad(bytes, p, "fewer than 128 levels") }
+            nodes.push(JsonNode { kind: if c == '{' { JSON_OBJECT } else { JSON_LIST }, off: 0, len: 0 })
+            p = json_blank(bytes, p + 1)
+            if p < bytes.len() && bytes[p] == c + 2 {
+                p += 1
+            } else {
+                open.push(JsonOpen { node: me, first: waiting.len() })
+                is_key = c == '{'
+                continue
+            }
+        } else if c == '-' || c >= '0' && c <= '9' {
+            let end = json_number(bytes, p)?
+            nodes.push(JsonNode { kind: JSON_NUMBER, off: (p - start).to_u32(), len: (end - p).to_u32() })
+            p = end
+        } else {
+            let (word, kind) = match c { 't' => ("true", JSON_TRUE), 'f' => ("false", JSON_FALSE), _ => ("null", JSON_NULL) }
+            if bytes.len() - p < word.len() || !json_same(word, bytes[p..p + word.len()]) { fail json_bad(bytes, p, "a JSON value") }
+            nodes.push(JsonNode { kind, off: 0, len: 0 })
+            p += word.len()
+        }
+        // A value ends here, and perhaps what it is in.
+        let done = me
+        while open.len() > 0 {
+            waiting.push(done)
+            p = json_blank(bytes, p)
+            let up = open[open.len() - 1]
+            let object = nodes[up.node.to_u64()].kind == JSON_OBJECT
+            if p < bytes.len() && bytes[p] == ',' {
+                is_key = object
+                p = json_blank(bytes, p + 1)
+                break
+            }
+            if p >= bytes.len() || bytes[p] != (if object { '}' } else { ']' }) { fail json_bad(bytes, p, if object { "`,` or `}`" } else { "`,` or `]`" }) }
+            p += 1
+            nodes[up.node.to_u64()].off = kids.len().to_u32()
+            nodes[up.node.to_u64()].len = (waiting.len() - up.first).to_u32()
+            for k in up.first..waiting.len() { kids.push(waiting[k]) }
+            waiting.truncate(up.first)
+            let _ = open.try_pop()
+            done = up.node
+        }
+        if open.len() == 0 { break }
+    }
+    if !std.bytes.is_valid_utf8(bytes[start..p]) { fail json_bad(bytes, start, "UTF-8") }
+    let text: Vec<u8> = Vec.with_capacity_u8(p - start)
+    text.push_bytes(bytes[start..p])
+    for i in 0..escaped.len() {
+        let n = nodes[escaped[i].to_u64()]
+        nodes[escaped[i].to_u64()].len = json_unescape(mut text, n.off.to_u64(), n.len.to_u64()).to_u32()
+    }
+    at = p
+    Json { text: move text, nodes: move nodes, kids: move kids }
+}
+
+// --- writing ---
+
+priv fn Json.width(d: Json, n: JsonNode) -> u64 {
+    let len = n.len.to_u64()
+    match n.kind {
+        JSON_NULL | JSON_TRUE => 4,
+        JSON_FALSE => 5,
+        JSON_NUMBER => len,
+        JSON_PLAIN => len + 2,
+        JSON_TEXT => {
+            let nothing: [u8; 0] = []
+            let at: u64 = 0
+            std.json.put_str_bytes(mut nothing, mut at, d.text[n.off.to_u64()..n.off.to_u64() + len])
+            at
+        }
+        // The brackets, a comma between two children, and in an object every other one is a colon.
+        _ => 2 + (if len > 0 { len - 1 } else { 0 }),
+    }
+}
+
+/// Bytes of the document when it is written.
+priv fn Json.size(d: Json) -> u64 {
+    let sum: u64 = 0
+    if !d.loose {
+        for i in 0..d.nodes.len() { sum += d.width(d.nodes[i]) }
+        return sum
+    }
+    let todo: Vec<u32> = [0]
+    while todo.try_pop() is .Some(i) {
+        let n = d.nodes[i.to_u64()]
+        sum += d.width(n)
+        if n.kind >= JSON_LIST { for k in 0..n.len.to_u64() { todo.push(d.kids[n.off.to_u64() + k]) } }
+    }
+    sum
+}
+
+/// Copies a piece of the text. Short ones go as a whole block, whose rest the next piece covers.
+@inline
+priv fn Json.piece(d: Json, off: u64, len: u64, mut out: [u8], at: u64) -> u64 {
+    if len <= 16 && off + 16 <= d.text.len() && at + 16 <= out.len() {
+        std.simd.u8x16.load(d.text.view_of(), off).store(mut out, at)
+    } else {
+        let _ = std.slice.copy_bytes(mut out[at..at + len], d.text[off..off + len])
+    }
+    at + len
+}
+
+priv fn Json.write(d: Json, i: u64, mut out: [u8], from: u64) -> u64 {
+    let n = d.nodes[i]
+    let at = from
+    match n.kind {
+        JSON_PLAIN => d.piece(n.off.to_u64() - 1, n.len.to_u64() + 2, mut out, at),
+        JSON_NUMBER => d.piece(n.off.to_u64(), n.len.to_u64(), mut out, at),
+        JSON_TEXT => {
+            std.json.put_str_bytes(mut out, mut at, d.text[n.off.to_u64()..n.off.to_u64() + n.len.to_u64()])
+            at
+        }
+        JSON_LIST | JSON_OBJECT => {
+            let object = n.kind == JSON_OBJECT
+            out[at] = if object { '{' } else { '[' }
+            at += 1
+            for k in 0..n.len.to_u64() {
+                if k > 0 {
+                    out[at] = if object && k % 2 == 1 { ':' } else { ',' }
+                    at += 1
+                }
+                at = d.write(d.kids[n.off.to_u64() + k].to_u64(), mut out, at)
+            }
+            out[at] = if object { '}' } else { ']' }
+            at + 1
+        }
+        kind => {
+            std.json.put(mut out, mut at, if kind == JSON_NULL { "null" } else if kind == JSON_TRUE { "true" } else { "false" })
+            at
+        }
+    }
+}
+
+impl std.Json for Json {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) {
+        let need = d.size()
+        // Where it does not fit, only its length is asked for.
+        if at > out.len() || out.len() - at < need { at = std.u64.saturating_add(at, need) } else { at = d.write(0, mut out, at) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Json fails { std.json.Bad } { json_read(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Json fails { std.json.Bad } { json_read(bytes, mut at, depth)? }
+    fn absent() -> Json fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a JSON value", found: .Missing } }
+}
