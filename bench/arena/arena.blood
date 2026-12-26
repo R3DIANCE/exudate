@@ -49,7 +49,7 @@ pub service Arena {
     @http.post(path: "/json")
     @http.query_params(k)
     @http.body(body)
-    fn turned(k: u64, body: std.json.Value) -> std.json.Value
+    fn turned(k: u64, move body: exudate.kit.Json) -> exudate.kit.Json
 }
 
 pub layer Arena.Live(move items: Vec<Item>): Arena needs { exudate.Waits } {
@@ -65,7 +65,10 @@ pub layer Arena.Live(move items: Vec<Item>): Arena needs { exudate.Waits } {
         for i in 0..n { out.push(priced(items[i], m ?? 1)) }
         Order { items: move out, count: n }
     }
-    fn turned(k: u64, body: std.json.Value) -> std.json.Value { turn(body, k) }
+    fn turned(k: u64, move body: exudate.kit.Json) -> exudate.kit.Json {
+        turn(mut body, body.root(), k)
+        body
+    }
 }
 
 fn priced(x: Item, m: i64) -> Priced {
@@ -75,28 +78,19 @@ fn priced(x: Item, m: i64) -> Priced {
     }
 }
 
-/// The document with every list in it reversed and then turned right by `k`.
-fn turn(v: std.json.Value, k: u64) -> std.json.Value {
-    match v {
-        .List { items } => {
-            let n = items.len()
-            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-            for i in 0..n { out.push(turn(items[(n - 1 + k % n + n - i) % n], k)) }
-            .List { items: out }
-        }
-        .Object { keys, values } => {
-            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-            for i in 0..values.len() { out.push(turn(values[i], k)) }
-            .Object { keys: keys.clone(), values: out }
-        }
-        _ => v.clone()
-    }
+/// Reverses every list in the document and then turns it right by `k`.
+fn turn(mut doc: exudate.kit.Json, at: exudate.kit.JsonAt, k: u64) {
+    doc.reverse(at)
+    doc.rotate(at, k)
+    for i in 0..doc.len(at) { if doc.item(at, i) is .Some(x) { turn(mut doc, x, k) } }
 }
 
 test "lists are reversed, then turned" {
-    let v = std.json.decode<std.json.Value>("{\"a\":[1,2,3,4],\"b\":[],\"c\":[[1,2,3]]}")?
-    assert std.json.encode(turn(v, 1)) == "{\"a\":[1,4,3,2],\"b\":[],\"c\":[[1,3,2]]}"
-    assert std.json.encode(turn(v, 6)) == "{\"a\":[2,1,4,3],\"b\":[],\"c\":[[3,2,1]]}"
+    for (k, want) in [(1u64, "{\"a\":[1,4,3,2],\"b\":[],\"c\":[[1,3,2]]}"), (6, "{\"a\":[2,1,4,3],\"b\":[],\"c\":[[3,2,1]]}")] {
+        let doc = std.json.decode<exudate.kit.Json>("{\"a\":[1,2,3,4],\"b\":[],\"c\":[[1,2,3]]}")?
+        turn(mut doc, doc.root(), k)
+        assert std.json.encode(doc) == want
+    }
 }
 
 fn dataset(path: str) -> Vec<Item> needs { std.sys.Fs } {

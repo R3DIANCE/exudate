@@ -201,7 +201,7 @@ Each layer wraps those above it in `provide`.
 | `Basic`, `Keys`, `Tokens`, `Require` | Finding out who calls, by password, API key or JWT, and which roles and scopes a path needs |
 | `Sessions`, `CookieSessions` | Sessions in memory, in SQL, or encrypted in the cookie |
 | `Limit`, `Once` | Rate limits with `Retry-After`, and `Idempotency-Key` |
-| `Compress`, `Etags`, `Cached` | zstd and gzip, 304 answers, replies from memory |
+| `Compress`, `Etags`, `Cached` | gzip and zstd, 304 answers, replies from memory |
 | `Files`, `Storage`, `Mailer` | Static files, uploads in a folder with signed links, mail through Resend or Postmark |
 | `Health`, `ApiDocs`, `Languages` | `/livez` and `/readyz`; OpenAPI 3.1, a page and `llms.txt`; the language of a request |
 | `Timetable`, `send_webhook`, `Browser` | Cron times, signed webhooks, a client with cookies for tests |

@@ -9,10 +9,10 @@ test "big text is compressed, small text is not" {
         assert gz.header("Content-Encoding") == .Some("gzip")
         assert gz.body.len() * 5 < plain.body.len()
         assert http.decode_content("gzip", gz.body.as_bytes(), 1_000_000)? == plain.body.as_bytes().to_vec()
-        let z = get("/big", "Accept-Encoding: gzip, zstd\r\n")
+        let z = get("/big", "Accept-Encoding: zstd, gzip;q=0.5\r\n")
         assert z.header("Content-Encoding") == .Some("zstd")
         assert http.decode_content("zstd", z.body.as_bytes(), 1_000_000)? == plain.body.as_bytes().to_vec()
-        assert get("/big", "Accept-Encoding: zstd;q=0, gzip\r\n").header("Content-Encoding") == .Some("gzip")
+        assert get("/big", "Accept-Encoding: gzip, zstd\r\n").header("Content-Encoding") == .Some("gzip")
         assert get("/big", "Accept-Encoding: identity\r\n").header("Content-Encoding") is .None
         assert get("/notes", "Accept-Encoding: gzip\r\n").header("Content-Encoding") is .None
     }

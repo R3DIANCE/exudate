@@ -4,12 +4,14 @@ namespace exudate
 pub struct CompressConfig {
     /// Shorter replies are sent as they are.
     pub at_least: u64 = 1_024,
+    /// From 1 to 9 for gzip. 1 is fastest. 6 takes three times as long or more, and saves 6 to 16 % of the bytes.
+    pub level: u8 = 1,
     /// Leave out pages that show a secret next to text the visitor chose: how well both compress
     /// together can give the secret away (BREACH).
     pub paths: Paths = Paths {},
 }
 
-/// Compresses text with zstd, or with gzip for clients that do not know zstd.
+/// Compresses text with gzip, or with zstd for clients that prefer it or do not take gzip.
 pub layer Compress(cfg: CompressConfig): http.App needs { http.App } {
     let scratch: std.sync.Mutex<std.compress.deflate.CompressScratch> = std.sync.Mutex.new<std.compress.deflate.CompressScratch>(std.compress.deflate.CompressScratch.new())
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
@@ -20,24 +22,24 @@ pub layer Compress(cfg: CompressConfig): http.App needs { http.App } {
         if !covered || r.body.len() < cfg.at_least || !squeezable(r) { return r }
         put(mut r, "Vary", "Accept-Encoding")
         if accept.len() == 0 { return r }
-        let .Some(way) = exudate.kit.preferred(accept, ["zstd", "gzip", "identity"]) else { return r }
+        let .Some(way) = exudate.kit.preferred(accept, ["gzip", "zstd", "identity"]) else { return r }
         if way == 2 { return r }
         let small: Vec<u8> = []
-        if way == 0 {
+        if way == 1 {
             small = std.compress.zstd.compress(r.body.as_bytes())
         } else {
-            small = scratch.with { mut s => gzip_with(r.body.as_bytes(), mut s) }
+            small = scratch.with { mut s => gzip_with(r.body.as_bytes(), cfg.level, mut s) }
         }
         if small.len() >= r.body.len() { return r }
         r.body = .Bytes(move small)
-        put(mut r, "Content-Encoding", if way == 0 { "zstd" } else { "gzip" })
+        put(mut r, "Content-Encoding", if way == 1 { "zstd" } else { "gzip" })
         r
     }
 }
 
-priv fn gzip_with(body: [u8], mut scratch: std.compress.deflate.CompressScratch) -> Vec<u8> {
+priv fn gzip_with(body: [u8], level: u8, mut scratch: std.compress.deflate.CompressScratch) -> Vec<u8> {
     let out: Vec<u8> = []
-    let _ = std.compress.gzip.compress_level_with_scratch_into(body, 4, mut scratch, mut out)
+    let _ = std.compress.gzip.compress_level_with_scratch_into(body, std.num.min(std.num.max(level, 1u8), 9u8), mut scratch, mut out)
     out
 }
 
