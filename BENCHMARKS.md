@@ -56,7 +56,8 @@ Times are the median per operation.
 | CORS origins | List or set | `http.Cors` as it is, a list | CORS origin among 5: walk the list 18.0 ns, hash set 8.9 ns. A set wins from 5 origins on. The 9 ns were not worth an own implementation of CORS |
 | Cross-site requests | Comparing the origin, or a token made with HMAC from the session id | Origin and `Sec-Fetch-Site` | refuse requests from other sites: compare the origin 121 ns, HMAC of the session id 189 ns. It also needs no change to forms |
 | ETags | xxHash64, wyhash, CRC-32C, BLAKE3 or SHA-256 | xxHash64 | ETag of 77572 bytes: xxh64 3,636 ns, wyhash 8,903 ns, crc32c 8,989 ns, blake3 16,488 ns, sha256 29,402 ns |
-| Compression | gzip at three levels, or zstd | zstd, then gzip 4 with kept buffers | compress 77572 bytes: gzip 1 88,490 ns, gzip 4 194,949 ns, gzip 6 293,891 ns, zstd 140,310 ns, gzip 4, buffers kept 181,127 ns. Result in bytes: gzip 1 13770, gzip 4 12583, gzip 6 12160, zstd 11855 |
+| Compression | gzip at three levels, or zstd | gzip 1 with kept buffers. `CompressConfig { level }` raises it | compress 77572 bytes: gzip 1, buffers kept 81,145 ns, gzip 4, buffers kept 187,123 ns, gzip 6 409,040 ns, zstd 235,521 ns. Result in bytes: gzip 1 13770, gzip 4 12583, gzip 6 12160, zstd 11855. The server's processor is mostly what is scarce: under load level 1 answers almost twice as many requests as level 4, see [arena/RESULTS.md](arena/RESULTS.md) |
+| JSON of any shape | A tree of values, or one copy of the text with a list of places | Places, `exudate.kit.Json` | JSON of any shape, 13980 bytes, reversed: exudate.kit.Json 12,743 ns, std.json.Value 51,051 ns. 10 allocations instead of 811, and 81 KB instead of 204 KB |
 | Request ids | UUIDv4, or UUIDv7 made in three ways | UUIDv7 from the clock and a mixed counter | request id: UUID v4 54 ns, UUID v7 76 ns, UUID v7, std.uuid.Sequence 73 ns, UUID v7, clock and mixed counter 28 ns. Such ids can be guessed, so they are only names, never secrets |
 | Security headers | Added one after the other, or a prepared block | One prepared block | eight security headers: one added after the other 164 ns, one prepared block 12.8 ns |
 | HTML escaping | Replacing five times, or one pass | One pass | escape HTML, one in 72 bytes: replace, five passes 176 ns, exudate.kit, one pass 113 ns, html package, one pass (early) 155 ns. With much to escape, replacing five times is faster (837.7 ns against 1198.4 ns). Usual text has little |
@@ -74,7 +75,7 @@ For these there is one usual way, or time does not decide between the ways: JWT 
 
 ## All numbers
 
-`blood build bench.main --release -o build/bench && ./build/bench 15`, on the computer above. Lowest and highest are of 15 rounds in which the candidates take turns. The last column is the result: equal within a group, or the figure itself where no time is given.
+`blood build bench.main --release -o build/bench && ./build/bench 15`, on the computer above. Lowest and highest are of 15 rounds in which the candidates take turns. The last column is the result: equal within a group, or the figure itself where no time is given. Compression of 77,572 bytes and JSON of any shape were measured later, while the computer had more other work.
 
 | Group | Candidate | Median ns | Lowest | Highest | Allocations | Bytes | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -168,11 +169,14 @@ For these there is one usual way, or time does not decide between the ways: JWT 
 | compress 1019 bytes | gzip 6 | 4242.0 | 4130.8 | 7269.2 | 1.0 | 1544.0 | 281 |
 | compress 1019 bytes | zstd | 3785.7 | 3723.5 | 17611.4 | 9.0 | 25824.0 | 246 |
 | compress 1019 bytes | gzip 4, buffers kept | 4145.3 | 4058.9 | 5924.7 | 0.0 | 0.0 | 281 |
-| compress 77572 bytes | gzip 1 | 88489.5 | 84971.2 | 140371.7 | 2.0 | 586980.0 | 13770 |
-| compress 77572 bytes | gzip 4 | 194949.1 | 184963.0 | 251412.5 | 3.0 | 883692.0 | 12583 |
-| compress 77572 bytes | gzip 6 | 293891.4 | 283224.2 | 516893.3 | 5.0 | 841012.0 | 12160 |
-| compress 77572 bytes | zstd | 140310.1 | 131258.3 | 366478.6 | 10.0 | 961838.0 | 11855 |
-| compress 77572 bytes | gzip 4, buffers kept | 181127.3 | 178163.6 | 317546.7 | 0.0 | 0.0 | 12583 |
+| compress 77572 bytes | gzip 1 | 112174.2 | 91025.0 | 204404.0 | 2.0 | 586980.0 | 13770 |
+| compress 77572 bytes | gzip 4 | 244231.7 | 191710.6 | 455057.7 | 3.0 | 883692.0 | 12583 |
+| compress 77572 bytes | gzip 6 | 409040.0 | 296036.4 | 510470.0 | 5.0 | 841012.0 | 12160 |
+| compress 77572 bytes | zstd | 235520.9 | 135581.1 | 306606.7 | 10.0 | 961838.0 | 11855 |
+| compress 77572 bytes | gzip 4, buffers kept | 187122.6 | 180634.0 | 210598.1 | 0.0 | 0.0 | 12583 |
+| compress 77572 bytes | gzip 1, buffers kept | 81145.1 | 78731.7 | 108063.7 | 0.0 | 0.0 | 13770 |
+| JSON of any shape, 13980 bytes, reversed | exudate.kit.Json | 12743.3 | 12380.5 | 33778.5 | 10.0 | 81432.0 | 13980 |
+| JSON of any shape, 13980 bytes, reversed | std.json.Value | 51050.7 | 48781.8 | 122692.3 | 811.0 | 204300.0 | 13980 |
 | request id | UUID v4 | 54.5 | 54.1 | 108.7 | 2.0 | 96.0 | 36 |
 | request id | UUID v7 | 75.8 | 74.9 | 109.3 | 2.0 | 96.0 | 36 |
 | request id | UUID v7, std.uuid.Sequence | 72.7 | 72.4 | 187.5 | 2.0 | 96.0 | 36 |

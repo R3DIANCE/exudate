@@ -56,7 +56,7 @@ priv fn documents(mut r: Report) {
     r.time(g, "std.json.Value", { =>
         let v = std.json.decode<std.json.Value>(text) catch { _ => return 0 }
         let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
-        for i in 0..v.len() { if v.at_view(v.len() - 1 - i) is .Some(x) { out.push(x.clone()) } }
+        for i in 0..v.len() { if v.at_view(v.len() - 1 - i) is .Some(x) { out.push(x.to_owned()) } }
         std.json.encode(std.json.Value.List { items: move out }).len()
     })
 }

@@ -6,7 +6,7 @@ What exudate offers for the common tasks of a web framework, and what is missing
 - **package**: Blood or one of its packages does it, and exudate works with it. A test here covers it only where the note says so.
 - **not done**: missing, with the reason.
 
-Of 116 features, 63 are done, 26 come from a package and 27 are not done.
+Of 117 features, 64 are done, 26 come from a package and 27 are not done.
 
 ## Routing
 
@@ -51,6 +51,7 @@ Of 116 features, 63 are done, 26 come from a package and 27 are not done.
 | Schema libraries (Zod, TypeBox, Valibot ..) | not done | JavaScript libraries. The rules above take their place |
 | Problem details (RFC 9457) | done | `Problems` |
 | Replies without private fields | package | The output type decides, through `std.Json` |
+| JSON of any shape | done | `exudate.kit.Json`, to read and to change |
 | Forms | package | `http`: `@http.form` |
 | File uploads | done | `parse_upload`, `check_files` |
 | Raw request bodies | package | `http`: `@http.raw_body` |
@@ -61,7 +62,7 @@ Of 116 features, 63 are done, 26 come from a package and 27 are not done.
 | HTML pages and templates | not done | Only `escape_html`. No template engine |
 | MessagePack | not done | Blood's package for it is marked early |
 | ETags and 304 | done | `Etags` |
-| Compression | done | `Compress` with zstd and gzip. No Brotli, because Blood can only read it |
+| Compression | done | `Compress` with gzip and zstd, level by choice. No Brotli, because Blood can only read it |
 | Static files | done | `Files`, on `http.serve_file` |
 
 ## Security
