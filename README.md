@@ -2,7 +2,7 @@
 
 A web framework for [Blood](https://github.com/anomalyco/blood), made of parts you stack. Blood's own `http` package turns a service into routes, a typed client and a contract. exudate adds what surrounds them: sign-in, sessions, input checks, limits, caching, compression, API docs, WebSockets, jobs, logs and metrics.
 
-You pay only for the parts you name. The program below is 836 KB, 107 KB more than the same without exudate, and the server runs in 7 MB of memory.
+You pay only for the parts you name. The program below is 855 KB, 126 KB more than the same on Blood's `http` alone, and the server runs in 7 MB of memory.
 
 > [!WARNING]
 > This is a first version for an early language. Sign-in, sessions and tokens rest on Blood's `std.crypto` and `tls`, which are pre-alpha and **have not been audited**. Do not protect anything valuable with it yet.
