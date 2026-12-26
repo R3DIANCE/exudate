@@ -35,14 +35,21 @@ layer ApiLive: Api needs { exudate.Visit } {
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host } {
+/// `main [std] PORT [cors]`. With `std` the server loop of Blood's `http` runs in place of ours.
+pub fn main() fails { std.sys.IoError, http.RouteConflict, exudate.ServeError } {
+    provide { std.sys.Host, std.Log.Null } {
         let args = std.os.args()
-        let port = (std.num.parse_u64(args[0]) ?? 3000).to_u16()
-        if args.len() > 1 && args[1] == "cors" {
-            provide { exudate.Visit.Live, ApiLive, Api.Http.App, exudate.Cors(http.CorsConfig { allow_origins: ["https://app.example"] }) } { http.serve(port)? }
+        let ours = args[0] != "std"
+        let at: u64 = if ours { 0 } else { 1 }
+        let port = (std.num.parse_u64(args[at]) ?? 3000).to_u16()
+        if args.len() > at + 1 && args[at + 1] == "cors" {
+            provide { exudate.Visit.Live, ApiLive, Api.Http.App, exudate.Cors(http.CorsConfig { allow_origins: ["https://app.example"] }) } { start(port, ours)? }
         } else {
-            provide { exudate.Visit.Live, ApiLive, Api.Http.App } { http.serve(port)? }
+            provide { exudate.Visit.Live, ApiLive, Api.Http.App } { start(port, ours)? }
         }
     }
+}
+
+fn start(port: u16, ours: bool) needs { http.App, exudate.Waits, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, exudate.ServeError } {
+    if ours { exudate.serve(port)? } else { http.serve(port)? }
 }

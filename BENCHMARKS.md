@@ -6,16 +6,22 @@ How the parts of exudate were chosen: common ways to do each job were written in
 
 One server with three routes: text; a path and a query parameter that are checked, with a JSON reply; and a JSON body that is checked. A second run adds CORS. The answers are checked first. Security headers and logs are off.
 
-| request | requests/s, median | lowest to highest | p50 us | p99 us | processor us per request |
-|---|---|---|---|---|---|
-| text | 111,369 | 102,109 to 113,936 | 556 | 966 | 8.8 |
-| path and query, JSON out | 106,518 | 89,081 to 112,730 | 573 | 1124 | 9.3 |
-| JSON in, checked, JSON out | 110,405 | 103,274 to 117,504 | 567 | 849 | 9.1 |
-| CORS | 104,398 | 94,114 to 107,295 | 586 | 1241 | 9.5 |
+| request | server | requests/s, median | lowest to highest | p50 us | p99 us | processor us per request |
+|---|---|---|---|---|---|---|
+| text | exudate | 96,462 | 81,106 to 105,108 | 605 | 1226 | 10.2 |
+| text | Blood's loop | 95,832 | 80,147 to 112,952 | 579 | 1343 | 10.1 |
+| path and query, JSON out | exudate | 90,165 | 66,964 to 103,270 | 628 | 1530 | 11.1 |
+| path and query, JSON out | Blood's loop | 96,308 | 72,451 to 108,628 | 602 | 1314 | 10.2 |
+| JSON in, checked, JSON out | exudate | 93,760 | 64,487 to 104,139 | 622 | 1421 | 10.7 |
+| JSON in, checked, JSON out | Blood's loop | 97,221 | 65,903 to 108,000 | 596 | 1296 | 9.7 |
+| CORS | exudate | 94,870 | 65,626 to 101,096 | 637 | 1232 | 10.4 |
+| CORS | Blood's loop | 100,030 | 50,087 to 106,053 | 607 | 1202 | 10.0 |
 
-It answers 64 ms after the start and then uses 6.4 MB of memory (2.8 private), and 6.5 MB (2.8 private) after the load. "Private" is memory that belongs to the process alone.
+"Blood's loop" is the same app under `http.serve`, where a handler that waits holds up the others. On Windows both are equal within the spread. On Linux, where exudate uses io_uring, see [arena/RESULTS.md](arena/RESULTS.md).
 
-- exudate 0.1.0, Blood 0.0.23, `--release`.
+exudate answers 71 ms after the start and then uses 6.8 MB of memory (3.9 private), and 7.0 MB (4.0 private) after the load. "Private" is memory that belongs to the process alone.
+
+- exudate 0.2.0, Blood 0.0.23, `--release`.
 - Intel Core i7-14700KF, 28 threads, 64 GB, Windows 11. One process, 64 connections from oha 1.17.0 for 1 second, 7 rounds.
 - The computer was not idle: other programs took about a fifth of its processor. That widens the spread.
 - oha itself reaches about 110,000 requests a second here, so exudate may be held back by it. Processor time per request does not have this problem.
@@ -26,7 +32,7 @@ blood build bench.server.main --release -o build/server
 python tools/http_bench.py servers.json path/to/oha 7 1
 ```
 
-`servers.json` maps names to commands: `{"exudate": ["build/server"]}`.
+`servers.json` maps names to commands: `{"exudate": ["/full/path/build/server"], "Blood's loop": ["/full/path/build/server", "std"]}`.
 
 ## Which way won
 

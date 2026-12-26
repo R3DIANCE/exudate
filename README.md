@@ -2,7 +2,7 @@
 
 A web framework for [Blood](https://github.com/anomalyco/blood), made of parts you stack. Blood's own `http` package turns a service into routes, a typed client and a contract. exudate adds what surrounds them: sign-in, sessions, input checks, limits, caching, compression, API docs, WebSockets, jobs, logs and metrics.
 
-You pay only for the parts you name. The program below is 765 KB, 36 KB more than the same without exudate, and the server runs in 6.5 MB of memory.
+You pay only for the parts you name. The program below is 836 KB, 107 KB more than the same without exudate, and the server runs in 7 MB of memory.
 
 > [!WARNING]
 > This is a first version for an early language. Sign-in, sessions and tokens rest on Blood's `std.crypto` and `tls`, which are pre-alpha and **have not been audited**. Do not protect anything valuable with it yet.
@@ -216,12 +216,12 @@ Requests per second over loopback, one server process on one core, 64 connection
 
 | Request | Requests/s |
 | --- | --- |
-| Text | 111,000 |
-| Path and query, JSON out | 107,000 |
-| JSON in, checked, JSON out | 110,000 |
-| CORS | 104,000 |
+| Text | 96,000 |
+| Path and query, JSON out | 90,000 |
+| JSON in, checked, JSON out | 94,000 |
+| CORS | 95,000 |
 
-It uses 6.5 MB of memory after this load. The machine did other work too, and the load generator is near its own limit at 110,000. [BENCHMARKS.md](https://github.com/R3DIANCE/exudate/blob/main/BENCHMARKS.md) has the spread, the commands, and how each part was chosen: common ways to do the same thing were built in Blood and measured against each other.
+It uses 7 MB of memory after this load. The machine did other work too, and the load generator is near its own limit at 110,000. [BENCHMARKS.md](https://github.com/R3DIANCE/exudate/blob/main/BENCHMARKS.md) has the spread, the commands, and how each part was chosen: common ways to do the same thing were built in Blood and measured against each other.
 
 ## Blood packages it builds on
 
