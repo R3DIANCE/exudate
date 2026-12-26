@@ -19,8 +19,6 @@ priv const UNREAD: u64 = 262_144
 /// So many bytes do not wait for long: their buffers are soon free for the next replies, which costs
 /// less than new ones.
 priv const MUCH: u64 = 32_768
-/// How long the loop may sleep without looking after replies that should be out already.
-priv const LIGHT_NS: u64 = 1_000_000
 
 /// The ring, and what belongs to the loop and not to a seat.
 priv struct Rig {
@@ -32,9 +30,6 @@ priv struct Rig {
     /// Something was handed over to be sent. That is mostly done as it is submitted, so there is news
     /// at once, and no need to set a timer first.
     sends: bool = false,
-    /// Sends after which nothing is left to do. Mostly they are done as they are submitted, so the loop
-    /// goes to sleep in the same call and hears of them when it wakes for something else.
-    light: u32 = 0,
     /// Bytes to send that the ring has not been given yet.
     bytes: u64 = 0,
     /// When the ring was last given its work, by the clock.
@@ -86,14 +81,10 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         let until: Option<u64> = f.timers.next_cached()
         if shut > now.ms { until = .Some(std.num.min(until ?? shut, shut)) }
         if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
-        let least: u32 = if rig.again.len() > 0 || rig.sends { 0 } else { 1 + rig.light }
+        let least: u32 = if rig.again.len() > 0 || rig.sends { 0 } else { 1 }
         rig.sends = false
-        let sleep = f.rest(until, now)
-        // When the socket of one of them is full, the loop would wait for too much.
-        if rig.light > 0 { sleep = .Some(std.num.min(sleep ?? LIGHT_NS, LIGHT_NS)) }
-        rig.light = 0
         rig.bytes = 0
-        if least > 0 && sleep is .Some(ns) {
+        if least > 0 && f.rest(until, now) is .Some(ns) {
             let at = std.sys.Clock.now() + ns
             if ns == 0 { least = 0 } else if rig.alarms == 0 || rig.alarm_at > at {
                 // It also ends with the next result, so it is set anew for every wait.
@@ -113,7 +104,7 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         for i in turn { attend(mut f, i, now, mut ring, mut rig) }
         let seen: u64 = 0
         while seen < MOST_RESULTS {
-            if (rig.sends || rig.light > 0) && std.sys.Clock.now() - rig.given > (if rig.bytes >= MUCH { TOGETHER_NS } else { 8 * TOGETHER_NS }) {
+            if rig.sends && std.sys.Clock.now() - rig.given > (if rig.bytes >= MUCH { TOGETHER_NS } else { 8 * TOGETHER_NS }) {
                 now = dates.now()
                 hand_over(mut f, now, mut ring, mut rig)
                 // New connections and timers get their turn too.
@@ -174,7 +165,6 @@ fn Rig.take(mut r: Rig, mut ring: std.sys.Uring) -> std.sys.UringCqe {
 /// else, because the rest of a long reply may follow.
 priv fn hand_over(mut f: Floor, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
     rig.sends = false
-    rig.light = 0
     rig.bytes = 0
     let _ = ring.submit_and_wait(0)
     if rig.next > MOST_RESULTS {
@@ -187,7 +177,14 @@ priv fn hand_over(mut f: Floor, now: http.Now, mut ring: std.sys.Uring, mut rig:
     while true {
         let e = ring.pop_cqe()
         if !e.ok { break }
-        if http.uring.tag(e.user_data) == TAG_SEND { did_send(mut f, http.uring.slot(e.user_data), e, now, mut ring, mut rig) } else { rig.later.push(e) }
+        let i = http.uring.slot(e.user_data)
+        if http.uring.tag(e.user_data) == TAG_SEND {
+            did_send(mut f, i, e, now, mut ring, mut rig)
+            continue
+        }
+        // The ring needs its buffers back at once, or others find none and go away empty.
+        if http.uring.tag(e.user_data) == TAG_SEAT { e.flags = f.take_bytes(i, e, mut ring) }
+        rig.later.push(e)
     }
     rig.given = std.sys.Clock.now()
 }
@@ -212,14 +209,20 @@ priv fn welcome(mut f: Floor, raw: i32, now: http.Now, mut ring: std.sys.Uring, 
     attend(mut f, i, now, mut ring, mut rig)
 }
 
+/// Takes what the kernel read out of its buffer. Returns the flags without the buffer.
+fn Floor.take_bytes(mut f: Floor, i: u64, e: std.sys.UringCqe, mut ring: std.sys.Uring) -> u32 {
+    if (e.flags & std.sys.URING_CQE_F_BUFFER) == 0 { return e.flags }
+    let buffer = (e.flags >> 16).to_u16()
+    let known = i < f.seats.len() && f.seats[i].gen == http.uring.gen(e.user_data) && f.seats[i].fd >= 0
+    if known && !f.seats[i].closing && !f.seats[i].shut && e.res > 0 { ring.copy_buf_into(buffer, e.res.to_u32(), mut f.seats[i].conn.rx) }
+    ring.recycle_buf(buffer)
+    e.flags & 0xffff & ~std.sys.URING_CQE_F_BUFFER
+}
+
 /// The kernel read something, or found that it cannot.
 priv fn got_bytes(mut f: Floor, i: u64, e: std.sys.UringCqe, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
     let known = i < f.seats.len() && f.seats[i].gen == http.uring.gen(e.user_data) && f.seats[i].fd >= 0
-    if (e.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
-        let buffer = (e.flags >> 16).to_u16()
-        if known && !f.seats[i].closing && !f.seats[i].shut && e.res > 0 { ring.copy_buf_into(buffer, e.res.to_u32(), mut f.seats[i].conn.rx) }
-        ring.recycle_buf(buffer)
-    }
+    let _ = f.take_bytes(i, e, mut ring)
     if !known { return }
     if (e.flags & std.sys.URING_CQE_F_MORE) == 0 {
         f.seats[i].recv_on = false
@@ -279,7 +282,7 @@ priv fn attend(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring, mut
                     f.seats[i].sending = true
                     f.seats[i].send_on = true
                     rig.bytes += long
-                    if f.seats[i].held.len() == 0 && !f.seats[i].conn.owed() && (f.seats[i].conn.phase() is .Writing { keep: true, .. }) && !f.seats[i].ended && !f.draining { rig.light += 1 } else { rig.sends = true }
+                    rig.sends = true
                 }
                 .Empty { buf } | .Full { buf } => {
                     f.seats[i].conn.tx = move buf
