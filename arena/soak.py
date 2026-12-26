@@ -122,6 +122,8 @@ def exchange(port, parts, pause):
         except socket.timeout: return bytes(got) + b"<no end>", True
         except OSError: whole = False
     got = re.sub(rb"Date: [^\r]*", b"Date:", bytes(got))
+    # Sent only when the body has not come yet.
+    got = got.replace(b"HTTP/1.1 100 Continue\r\n\r\n", b"")
     # When several things are wrong, which one is told depends on how much had arrived when the server looked.
     return re.sub(rb"(?s)HTTP/1\.1 (4\d\d|501|505)[^\r]*\r\n(?:[^\r\n]+\r\n)*?Connection: close\r\n.*", b"HTTP/1.1 refused, closed", got), whole
 

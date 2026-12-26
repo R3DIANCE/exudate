@@ -23,6 +23,13 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
+      # The longer version is soak.yml.
+      - name: Damaged input to every server loop
+        run: |
+          blood build arena.main --release -o "$RUNNER_TEMP/server"
+          echo '[]' > "$RUNNER_TEMP/data.json"
+          python3 arena/soak.py fuzz "$RUNNER_TEMP/server" "$RUNNER_TEMP/data.json" 20000
+          python3 arena/soak.py soak "$RUNNER_TEMP/server" "$RUNNER_TEMP/data.json" 0.2 ring
       - name: The README is that of the main package
         run: cmp README.md exudate/README.md
       # Each package as other projects get it: added as a dependency, where stricter rules apply.
