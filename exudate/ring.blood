@@ -16,9 +16,9 @@ priv const MOST_RESULTS: u64 = 4_096
 /// Bytes that may arrive while the client does not read its replies.
 priv const UNREAD: u64 = 262_144
 
-/// So many bytes do not wait for long: their buffers are soon free for the next replies, which costs
-/// less than new ones.
-priv const MUCH: u64 = 32_768
+/// A reply this long goes out during the turn: the rest of it may have to follow, and its buffer is soon
+/// free for the next one. Shorter replies are cheaper to send all together.
+priv const LONG: u64 = 32_768
 
 /// The ring, and what belongs to the loop and not to a seat.
 priv struct Rig {
@@ -30,8 +30,8 @@ priv struct Rig {
     /// Something was handed over to be sent. That is mostly done as it is submitted, so there is news
     /// at once, and no need to set a timer first.
     sends: bool = false,
-    /// Bytes to send that the ring has not been given yet.
-    bytes: u64 = 0,
+    /// A long reply waits to be given to the ring.
+    long: bool = false,
     /// When the ring was last given its work, by the clock.
     given: u64 = 0,
     /// Results that were looked at but wait for their turn, from `next` on.
@@ -83,7 +83,7 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         if f.draining { until = .Some(std.num.min(until ?? drained, drained)) } else if tick > 0 { until = .Some(std.num.min(until ?? next_tick, next_tick)) }
         let least: u32 = if rig.again.len() > 0 || rig.sends { 0 } else { 1 }
         rig.sends = false
-        rig.bytes = 0
+        rig.long = false
         if least > 0 && f.rest(until, now) is .Some(ns) {
             let at = std.sys.Clock.now() + ns
             if ns == 0 { least = 0 } else if rig.alarms == 0 || rig.alarm_at > at {
@@ -104,7 +104,7 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         for i in turn { attend(mut f, i, now, mut ring, mut rig) }
         let seen: u64 = 0
         while seen < MOST_RESULTS {
-            if rig.sends && std.sys.Clock.now() - rig.given > (if rig.bytes >= MUCH { TOGETHER_NS } else { 8 * TOGETHER_NS }) {
+            if rig.long && std.sys.Clock.now() - rig.given > TOGETHER_NS {
                 now = dates.now()
                 hand_over(mut f, now, mut ring, mut rig)
                 // New connections and timers get their turn too.
@@ -165,7 +165,7 @@ fn Rig.take(mut r: Rig, mut ring: std.sys.Uring) -> std.sys.UringCqe {
 /// else, because the rest of a long reply may follow.
 priv fn hand_over(mut f: Floor, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
     rig.sends = false
-    rig.bytes = 0
+    rig.long = false
     let _ = ring.submit_and_wait(0)
     if rig.next > MOST_RESULTS {
         // What was looked at goes, even if there is always more.
@@ -271,7 +271,7 @@ priv fn attend(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring, mut
         if f.unsent(i) {
             let tx = std.mem.replace(mut f.seats[i].conn.tx, std.bytes.Bytes.new())
             let fd = std.os.from_raw(f.seats[i].fd)
-            let long = tx.len() - f.seats[i].conn.sent
+            let long = tx.len() - f.seats[i].conn.sent >= LONG
             let pushed: std.sys.UringSendPush = match std.sys.Net.native_fd(fd) {
                 .Some(n) => ring.push_send(n, move tx, f.seats[i].conn.sent, http.uring.user_data(TAG_SEND, gen, i)),
                 .None => .Full { buf: move tx },
@@ -281,7 +281,7 @@ priv fn attend(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring, mut
                 .Queued => {
                     f.seats[i].sending = true
                     f.seats[i].send_on = true
-                    rig.bytes += long
+                    if long { rig.long = true }
                     rig.sends = true
                 }
                 .Empty { buf } | .Full { buf } => {
