@@ -3,6 +3,8 @@
 /// `http.Conn`.
 namespace exudate
 
+/// Waits that end within so many nanoseconds wake the loop once.
+priv const TOGETHER: u64 = 50_000
 /// Bytes a connection may send ahead while its request waits.
 priv const AHEAD: u64 = 65_536
 
@@ -388,7 +390,7 @@ pub fn Floor.settle(mut f: Floor, from: u64) {
 pub fn Floor.rest(f: Floor, until: Option<u64>, now: http.Now) -> Option<u64> needs { std.sys.Clock } {
     let most: Option<u64> = match until { .Some(t) => .Some(if t > now.ms { (t - now.ms) * 1_000_000 } else { 0 }), .None => .None }
     if f.alarms.len() == 0 { return most }
-    let left = std.u64.saturating_sub(f.alarms[0].0, std.sys.Clock.now())
+    let left = std.u64.saturating_sub(std.u64.saturating_add(f.alarms[0].0, TOGETHER), std.sys.Clock.now())
     .Some(std.num.min(most ?? left, left))
 }
 
