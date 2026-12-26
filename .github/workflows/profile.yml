@@ -5,6 +5,7 @@ on:
     inputs:
       way: { default: "ring" }
       path: { default: "/baseline11?a=13&b=42" }
+      load: { type: choice, options: [path, json, json-comp], default: path, description: "The path, or what HttpArena sends in that profile" }
       flags: { description: "More flags for the compiler", default: "" }
 permissions: { contents: read }
 env: { BLOOD: 0.0.23 }
@@ -23,12 +24,15 @@ jobs:
           blood build arena.main --release --symbols ${{ inputs.flags }} -o server
           . arena/pins.env
           curl -fsSL --retry 5 -o dataset.json "https://raw.githubusercontent.com/http-arena/HttpArena/$HTTPARENA/data/dataset.json"
+          curl -fsSL --retry 5 -o json_bodies.py "https://raw.githubusercontent.com/http-arena/HttpArena/$HTTPARENA/scripts/json_bodies.py"
+          python3 json_bodies.py --write bodies
+          python3 arena/wrk_script.py "${{ inputs.load }}" "${{ inputs.path }}" bodies > load.lua
           sudo apt-get update -qq; sudo apt-get install -y -qq wrk linux-tools-common "linux-tools-$(uname -r)" >/dev/null
       - name: Sample
         run: |
           perf=$(ls /usr/lib/linux-tools*/*/perf | tail -1)
           taskset -c 0 ./server 8080 dataset.json ${{ inputs.way }} & sleep 1
-          taskset -c 2,3 wrk -t2 -c64 -d25s "http://127.0.0.1:8080${{ inputs.path }}" & sleep 1
+          taskset -c 2,3 wrk -t2 -c64 -d25s -s load.lua "http://127.0.0.1:8080${{ inputs.path }}" & sleep 1
           sudo "$perf" record -q -F 2999 -e cpu-clock:u -o flat.data -p "$(pgrep -x server)" -- sleep 10
           sudo "$perf" record -q -F 999 -e cpu-clock:u --call-graph dwarf,16384 -o deep.data -p "$(pgrep -x server)" -- sleep 4
           wait %2
@@ -37,6 +41,7 @@ jobs:
           kill %1
       # Few requests at a fixed rate, where every request pays for its own wake-up.
       - name: At a low rate
+        if: inputs.load == 'path'
         run: |
           perf=$(ls /usr/lib/linux-tools*/*/perf | tail -1); sudo apt-get install -y -qq strace >/dev/null
           curl -fsSL --retry 5 -o oha https://github.com/hatoo/oha/releases/download/v1.17.0/oha-linux-amd64; chmod +x oha
