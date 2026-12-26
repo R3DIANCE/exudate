@@ -2,6 +2,7 @@
 """Mistreats the arena server. Needs Python only, and a server built with `blood build bench/arena`.
 
   soak.py fuzz SERVER DATASET CASES [WAY..]     same damaged input to every way of serving; replies must agree
+  soak.py big SERVER DATASET COUNT [WAY..]      requests far too long; the refusal must reach the client
   soak.py soak SERVER DATASET MINUTES WAY       good, slow, rude and broken clients at once; memory must not grow
 
 A WAY is an argument of the server: std (the loop of Blood's http), poll or ring. SEED=n repeats a run."""
@@ -186,6 +187,42 @@ def fuzz(exe, data, cases, ways):
     return 1 if bad else 0
 
 
+def big_part(port, seed, count, out):
+    r, lost, how = random.Random(seed), 0, {}
+    for i in range(count):
+        ask = b"GET /" + b"x" * r.randrange(20_000, 300_000) + b" HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        if i % 2: ask = good(r)[0] + ask
+        got, step = b"", "connect"
+        try:
+            with dial(port) as s:
+                step = "send"; s.sendall(ask)
+                step = "receive"
+                while b := s.recv(65536): got += b
+                step = "end"
+        except OSError as e: step += f" {type(e).__name__}"
+        if b"HTTP/1.1 4" not in got or step != "end":
+            lost += 1
+            how[f"{step}, {len(got)} bytes"] = how.get(f"{step}, {len(got)} bytes", 0) + 1
+    out.put((lost, how))
+
+
+def big(exe, data, count, ways):
+    failed = 0
+    for way in ways:
+        s, out = Server(exe, data, way), mp.Queue()
+        ps = [mp.Process(target=big_part, args=(s.port, i, count // 16, out)) for i in range(16)]
+        for p in ps: p.start()
+        done = [out.get() for _ in ps]
+        for p in ps: p.join()
+        s.stop()
+        lost, how = sum(d[0] for d in done), {}
+        for d in done:
+            for k, v in d[1].items(): how[k] = how.get(k, 0) + v
+        print(f"{way}: {count // 16 * 16} refused, {lost} answers lost {how or ''}")
+        failed += lost
+    return 1 if failed else 0
+
+
 # --- soak ---
 
 def polite(port, r, count):
@@ -309,4 +346,5 @@ if __name__ == "__main__":
     what, exe, data, n, *ways = sys.argv[1:]
     exe, data = os.path.abspath(exe), os.path.abspath(data)
     if what == "fuzz": sys.exit(fuzz(exe, data, int(n), ways or ["std", "poll", "ring"]))
+    if what == "big": sys.exit(big(exe, data, int(n), ways or ["std", "poll", "ring"]))
     sys.exit(soak(exe, data, float(n), ways[0]))
