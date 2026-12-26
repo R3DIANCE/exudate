@@ -3,26 +3,14 @@
 Layers for [exudate](https://github.com/R3DIANCE/exudate) that show what a server does: one log line per request, metrics for Prometheus, and traces.
 
 ```blood
-@derive(http.Api)
-service Shop {
-    @http.get(path: "/orders/{id}")
-    fn order(id: u64) -> str
-}
-
-layer ShopLive: Shop {
-    fn order(id: u64) -> str { "order $id" }
-}
-
-fn main() fails { std.os.Errno, exudate.ServeError } {
+fn main() fails { exudate.ServeError } {
     provide {
-        std.sys.Host, exudate.Visit.Live, ShopLive, Shop.Http.App,
-        exudate.observe.Meters.Live("shop"), exudate.observe.Trace.Live, std.Log.Null, log.Stderr(log.Stderr.Config {}),
-        exudate.observe.Traced(exudate.observe.TracedConfig {}),
-        exudate.observe.AccessLog(exudate.observe.AccessLogConfig {}),
-        exudate.observe.Measured(exudate.observe.MeasuredConfig { token: "for-prometheus" }),
-        exudate.Requests(exudate.RequestsConfig {}),
+        exudate.Routes(exudate.get("/orders/{id}") { c => c.text("order ${c.path("id")}") }),
+        exudate.observe.Meters.Live("shop"), exudate.observe.Trace.Live,
+        exudate.observe.Traced(.{}), exudate.observe.AccessLog(.{}), exudate.observe.Measured(token: "for-prometheus"),
+        exudate.Usual, log.Stderr(.{}),
     } {
-        exudate.serve(8080)?
+        exudate.run()?
     }
 }
 ```

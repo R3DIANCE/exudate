@@ -1,0 +1,56 @@
+# The same app written the short and the long way, taking turns. Only started by hand.
+name: forms
+on:
+  workflow_dispatch:
+    inputs:
+      rounds: { default: "7" }
+permissions: { contents: read }
+env: { BLOOD: 0.0.23 }
+concurrency: { group: arena }
+jobs:
+  forms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=/usr/bin/clang-18
+          blood pkg fetch
+          for way in long short; do blood build bench.forms.$way.main --release -o $way; strip -o $way.stripped $way; done
+          ls -l long* short*
+          sudo apt-get update -qq; sudo apt-get install -y -qq wrk >/dev/null
+          cat > post.lua <<'L'
+          wrk.method = "POST"; wrk.headers["Content-Type"] = "application/json"
+          wrk.body = '{"title":"Buy milk","tags":["home","today"]}'
+          L
+      - name: Measure
+        run: |
+          lscpu | grep "Model name"; port=9000
+          trap "pkill -P $$ || true" EXIT
+          for round in $(seq ${{ inputs.rounds }}); do
+            for way in $(printf 'long\nshort\n' | shuf); do
+              port=$((port + 1)); taskset -c 0,1 ./$way $port & p=$!; sleep 1
+              for path in /hello/ada "/users/7?verbose=true" /notes; do
+                with=; [ $path = /notes ] && with="-s post.lua"
+                a=($(awk '{print $14 + $15}' /proc/$p/stat))
+                taskset -c 2,3 wrk -t2 -c64 -d4s --latency $with "http://127.0.0.1:$port$path" > wrk.txt
+                b=($(awk '{print $14 + $15}' /proc/$p/stat))
+                n=$(grep -oE '[0-9]+ requests in' wrk.txt | cut -d' ' -f1)
+                ! grep "Non-2xx" wrk.txt
+                echo "R ${path%%\?*} $way $((n / 4)) $(( (b - a) * 10000000 / n )) $(awk '/VmRSS/ {print $2}' /proc/$p/status) $(grep -E '^ +99%' wrk.txt | tr -d ' ' | sed 's/.*%//')"
+              done
+              kill $p; wait $p || true
+            done
+          done | tee all.txt
+          python3 - <<'P'
+          import statistics as st
+          rows = [l.split()[1:] for l in open("all.txt") if l.startswith("R ")]
+          for path in dict.fromkeys(r[0] for r in rows):
+              for way in ("long", "short"):
+                  x = [r for r in rows if r[0] == path and r[1] == way]
+                  n = [int(r[2]) for r in x]
+                  print(f"{path:12} {way:6} {st.median(n):9,.0f} requests/s ({min(n):,} to {max(n):,}), {st.median(int(r[3]) for r in x) / 1000:.2f} us each, {st.median(int(r[4]) for r in x) / 1024:.1f} MiB, 99% within {sorted(r[5] for r in x)}")
+          P

@@ -23,12 +23,12 @@ layer DoorLive: Door {
 
 fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide {
-        std.sys.Host, std.tasks.PoolTasks, exudate.socket.Rooms.Live(exudate.socket.RoomsConfig {}), Chat,
-        DoorLive, Door.Http.App, http.Exchange.FromApp, exudate.socket.Gate(exudate.socket.GateConfig {}),
+        std.sys.Host, std.tasks.PoolTasks, exudate.socket.Rooms.Live(.{}), Chat,
+        DoorLive, Door.Http.App, http.Exchange.FromApp, exudate.socket.Gate(.{}),
         http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
     } {
         scope {
-            let sockets = fork { exudate.socket.serve_sockets(exudate.socket.RoomsConfig {})? }
+            let sockets = fork { exudate.socket.serve_sockets(.{})? }
             let served: Option<()> = try http.serve_exchange(8080)
             exudate.socket.Rooms.stop()
             sockets.join()?

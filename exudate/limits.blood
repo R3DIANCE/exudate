@@ -110,12 +110,18 @@ priv struct Gate { limiter: exudate.kit.Limiter, wrong: str = "" }
 priv fn gate_of(cfg: AtMostConfig) -> std.sync.Mutex<Gate> needs { std.sys.Random } {
     let set = 0u64
     for one in [cfg.per_second, cfg.per_minute, cfg.per_hour] { if one > 0 { set += 1 } }
-    let gate = try {
-        Gate { limiter: exudate.kit.Limiter.new(cfg.rate(), cfg.at_once(), 100_000, std.crypto.SipKey.random()?)?, wrong: if set == 1 { "" } else { "set one of per_second, per_minute and per_hour" } }
-    } catch {
-        std.os.Errno { .. } => Gate { limiter: exudate.kit.Limiter.nearly_closed(NO_KEY), wrong: "no random bytes" },
-        exudate.kit.BadRate {} => Gate { limiter: exudate.kit.Limiter.nearly_closed(NO_KEY), wrong: "set one of per_second, per_minute and per_hour, not too large" },
+    let wrong = if set == 1 { "" } else { "set one of per_second, per_minute and per_hour" }
+    let limiter = try { exudate.kit.Limiter.new(cfg.rate(), cfg.at_once(), 100_000, std.crypto.SipKey.random()?)? } catch {
+        std.os.Errno { .. } => {
+            wrong = "no random bytes"
+            exudate.kit.Limiter.nearly_closed(NO_KEY)
+        }
+        exudate.kit.BadRate {} => {
+            if set == 1 { wrong = "the rate or the burst is too large" }
+            exudate.kit.Limiter.nearly_closed(NO_KEY)
+        }
     }
+    let gate = Gate { limiter, wrong }
     std.sync.Mutex.new<Gate>(gate)
 }
 

@@ -1,0 +1,335 @@
+namespace exudate_tests
+
+@derive(std.Json, exudate.kit.Valid)
+struct Wish {
+    @exudate.kit.Valid(format: .NotBlank, max: 20)
+    text: str,
+}
+
+@derive(exudate.State)
+struct Wishes { all: Vec<Wish> = [], runs: u64 = 0 }
+
+fn said(r: http.TestRes) -> str { r.body_text() catch { _ => "not text" } }
+
+fn page_routes() -> exudate.Table {
+    exudate
+        .get("/hello/{name}") { c => c.text("Hello, ${c.path("name")}!") }
+        .get("/pairs/{a}/of/{b}") { c => c.text("${c.path("b")} ${c.path("a")} [${c.path("c")}]") }
+        .get("/number/{n}") { c => c.text("${c.number("n")? + 1}") }
+        .get("/query") { c => c.text("${c.query("q") ?? "none"}, ${c.query("n") ?? "none"}") }
+        .post("/form") { c => c.text(c.form("city") ?? "none") }
+        .get("/head") { c => c.text("${c.header("X-One") ?? "none"} ${c.cookie("pet") ?? "none"}") }
+        .post("/wish") { c => c.created(c.input<Wish>()?) }
+        .put("/any") { c => c.json(c.body<Wish>()?) }
+        .patch("/any") { c => c.done() }
+        .delete("/any") { _ => .Ok(()) }
+        .on(.Query, "/any") { c => c.text("asked") }
+        .get("/go") { c => c.go("/hello/ada") }
+        .get("/page") { c =>
+            c.put("X-Two", "2")
+            c.put("X-Bad", "a\r\nX-Evil: 1")
+            c.put_cookie("pet", "cat")
+            c.html("<p>${c.id().len()}</p>")
+        }
+        .get("/found/{n}") { c =>
+            let some: Option<str> = if c.path("n") == "1" { .Some("one") } else { .None }
+            c.text(c.found(move some)?)
+        }
+        .get("/no") { c => .Err(c.no(403)) }
+        .get("/send") { c => c.send(http.Response.status(418)) }
+}
+
+test "functions answer requests" {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(page_routes()), exudate.Problems, exudate.Requests(.{}) } {
+        assert body(get("/hello/Ada%20L")) == "Hello, Ada L!"
+        for bad in ["%2Fetc", "a%5Cb", "%00", "%2e%2e", "%zz", "a%0Ab"] { assert get("/hello/$bad").status == 400 || get("/hello/$bad").status == 404 }
+        assert body(get("/pairs/1/of/2")) == "2 1 []"
+        assert body(get("/number/41")) == "42"
+        for wrong in ["x", "-1", "99999999999999999999", "1x"] { assert get("/number/$wrong").status == 404 }
+        assert body(get("/query?n=a%26b&q=c+d")) == "c d, a&b"
+        assert said(http.call_req(http.TestReq.post("/form").header("Content-Type", "application/x-www-form-urlencoded").body_text("a=1&city=Z%C3%BCrich"))) == "Zürich"
+        assert body(get("/head", "X-One: 1\r\nCookie: a=b; pet=dog\r\n")) == "1 dog"
+        assert http.call_req(http.TestReq.put("/any").body_json("{\"text\":\" \"}")).status == 200
+        assert http.call_req(http.TestReq.patch("/any")).status == 204
+        assert http.call_req(http.TestReq.delete("/any")).status == 204
+        assert said(http.call_req(http.TestReq.new(.Query, "/any"))) == "asked"
+        let go = get("/go")
+        assert go.status == 303
+        assert go.header("Location") == .Some("/hello/ada")
+        let page = get("/page")
+        assert page.header("X-Two") == .Some("2")
+        assert page.header("X-Evil") is .None && page.header("X-Bad") is .None
+        assert page.header("Set-Cookie") == .Some("pet=cat; Path=/; SameSite=Lax; Secure; HttpOnly")
+        assert page.content_type == "text/html; charset=utf-8"
+        assert body(page) == "<p>36</p>"
+        assert get("/found/1").status == 200
+        assert get("/found/2").status == 404
+        assert get("/no").status == 403
+        assert get("/send").status == 418
+        assert get("/nowhere").status == 404
+        let other = http.call_req(http.TestReq.delete("/hello/ada"))
+        assert other.status == 405
+        assert other.has_header("Allow")
+    }
+}
+
+test "input is read and checked in one call, and the client is told what is wrong" {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(page_routes()), exudate.Problems } {
+        let ok = http.call_req(http.TestReq.post("/wish").body_json("{\"text\":\"a bike\"}"))
+        assert ok.status == 201
+        assert said(ok) == "{\"text\":\"a bike\"}"
+        let bad = http.call_req(http.TestReq.post("/wish").body_json("{\"text\":\" \"}"))
+        assert bad.status == 422
+        assert said(bad) == "{\"title\":\"Unprocessable Content\",\"status\":422,\"errors\":[{\"path\":\"text\",\"message\":\"must not be blank\"}]}"
+        let broken = http.call_req(http.TestReq.post("/wish").body_json("{\"text\":"))
+        assert broken.status == 422
+        assert !said(broken).contains("errors")
+        // What was wrong before does not stick.
+        assert http.call_req(http.TestReq.post("/wish").body_json("{\"text\":\"a\"}")).status == 201
+    }
+}
+
+fn wish_routes() -> exudate.StateTable<Wishes> {
+    Wishes
+        .get("/") { w, c => c.json(w.all) }
+        .post("/") { w, c =>
+            w.all.push(c.input<Wish>()?)
+            c.done()
+        }
+        .delete("/{at}") { w, c =>
+            let at = c.number("at")?
+            c.json(c.found(w.all.try_remove(at))?)
+        }
+}
+
+test "functions share a value" {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, Wishes.Routes(exudate.shared(Wishes {}), Wishes.get("/count") { w, c => c.text("${w.all.len()}") }.under("/wishes", wish_routes())) } {
+        for t in ["a", "b", "c"] { assert http.call_req(http.TestReq.post("/wishes/").body_json("{\"text\":\"$t\"}")).status == 204 }
+        assert http.call_req(http.TestReq.post("/wishes/").body_json("{\"text\":\"\"}")).status == 422
+        assert body(get("/count")) == "3"
+        assert said(http.call_req(http.TestReq.delete("/wishes/1"))) == "{\"text\":\"b\"}"
+        assert http.call_req(http.TestReq.delete("/wishes/7")).status == 404
+        assert body(get("/wishes/")) == "[{\"text\":\"a\"},{\"text\":\"c\"}]"
+        assert get("/wishes/none").status == 405
+    }
+}
+
+test "functions stand beside a typed service, and under a path" {
+    let more = exudate.get("/ping") { c => c.text("pong") }.under("/pages", page_routes())
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, NotesLive, Notes.Http.App, exudate.AlsoRoutes(move more) } {
+        assert get("/notes").status == 200
+        assert body(get("/ping")) == "pong"
+        assert body(get("/pages/hello/ada")) == "Hello, ada!"
+        assert get("/hello/ada").status == 404
+        assert http.call_req(http.TestReq.post("/ping")).status == 405
+    }
+}
+
+test "two functions for one path are refused at the start" {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(exudate.get("/a") { c => c.text("1") }.get("/a") { c => c.text("2") }) } {
+        assert try { let _ = http.compile_app()?; false } catch { _ => true }
+    }
+}
+
+fn visits() -> exudate.Table {
+    exudate
+        .get("/count") { c =>
+            let seen = c.session("seen") ?? ""
+            c.put_session("seen", "${seen}x")
+            c.text(seen)
+        }
+        .get("/take") { c => c.text(c.take_session("seen") ?? "none") }
+        .get("/renew") { c =>
+            c.renew_session()
+            c.done()
+        }
+        .get("/end") { c =>
+            c.end_session()
+            c.done()
+        }
+        .get("/plain") { c => c.text("plain") }
+}
+
+test "functions have a session" {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(visits()), exudate.SessionsInMemory } {
+        let b = exudate.Browser.new()?
+        assert get("/plain").header("Set-Cookie") is .None
+        for want in ["", "x", "xx"] { assert said(b.get("/count")) == want }
+        let renewed = b.get("/renew")
+        assert renewed.has_header("Set-Cookie")
+        assert said(b.get("/count")) == "xxx"
+        assert said(b.get("/take")) == "xxxx"
+        assert said(b.get("/take")) == "none"
+        let _ = b.get("/count")
+        let _ = b.get("/end")
+        assert said(b.get("/count")) == ""
+        // Another browser has another session.
+        assert body(get("/count")) == ""
+    }
+}
+
+test "a function that uses the session of an app without sessions fails loudly" {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(visits()) } {
+        assert get("/count").status == 500
+        assert get("/take").status == 500
+        assert get("/end").status == 500
+        assert get("/plain").status == 200
+    }
+}
+
+test "AtMost holds off too many requests" {
+    provide { std.sys.Random.Live, std.sys.Clock.Test, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(page_routes()), exudate.AtMost(per_minute: 8, by: .Header("X-Who"), paths: .{ only: ["/hello"] }) } {
+        std.sys.Clock.TestControl.advance(std.time.seconds(1000))
+        for _ in 0..2 { assert get("/hello/a", "X-Who: a\r\n").status == 200 }
+        let no = get("/hello/a", "X-Who: a\r\n")
+        assert no.status == 429
+        assert no.header("Retry-After") == .Some("8")
+        assert get("/hello/a", "X-Who: b\r\n").status == 200
+        assert get("/query").status == 200
+        std.sys.Clock.TestControl.advance(std.time.seconds(8))
+        assert get("/hello/a", "X-Who: a\r\n").status == 200
+    }
+}
+
+fn starts(cfg: exudate.AtMostConfig) -> str needs { std.sys.Clock, std.sys.Random } {
+    provide { std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(visits()), exudate.AtMost(cfg.clone()) } {
+        try {
+            let _ = http.compile_app()?
+            "yes"
+        } catch {
+            http.RouteConflict.InvalidPattern { reason, .. } => reason,
+            _ => "routes",
+        }
+    }
+}
+
+test "an app with a limit that makes no sense does not start" {
+    provide { std.sys.Host } {
+        assert starts(exudate.AtMostConfig { per_second: 1 }) == "yes"
+        assert starts(exudate.AtMostConfig { per_hour: 3, burst: 9 }) == "yes"
+        assert starts(exudate.AtMostConfig {}).contains("set one of")
+        assert starts(exudate.AtMostConfig { per_second: 1, per_hour: 1 }).contains("set one of")
+        assert starts(exudate.AtMostConfig { per_minute: 1, burst: std.u64.MAX }).contains("too large")
+    }
+}
+
+test "callers and docs in short" {
+    let table = exudate.get("/me") { c => c.text("${c.user()} ${if c.caller() is .Some(_) { "in" } else { "out" }}") }.post("/files/*rest") { c => c.done() }
+    provide {
+        std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(move table),
+        exudate.Keys(exudate.keys([("ada", "key-of-ada"), ("bob", "key-of-bob")]), .{}), exudate.ApiDocs(title: "Short"),
+    } {
+        assert body(get("/me", "X-Api-Key: key-of-bob\r\n")) == "bob in"
+        assert body(get("/me")) == " out"
+        assert get("/me", "X-Api-Key: other\r\n").status == 401
+        let doc = body(get("/openapi.json"))
+        assert doc.contains("\"/me\":{\"get\":")
+        assert doc.contains("\"/files/{rest}\":{\"post\":")
+        assert doc.contains("\"name\":\"rest\",\"in\":\"path\",\"required\":true")
+        assert body(get("/llms.txt")).contains("- `GET /me` Answers 200.")
+        assert body(get("/docs")).contains("GET /me")
+    }
+}
+
+layer Who: http.App needs { exudate.Visit } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.text(200, "${exudate.user()}, ${exudate.caller() is .Some(_)}") }
+}
+
+test "caller() and user() tell a service who calls" {
+    provide { std.sys.Host, exudate.Visit.Live, Who, exudate.Keys(exudate.keys([("ada", "key-of-ada")]), .{}) } {
+        assert body(get("/", "X-Api-Key: key-of-ada\r\n")) == "ada, true"
+        assert body(get("/")) == ", false"
+    }
+}
+
+layer Doubler: exudate.Worker { fn run(job: exudate.Job) -> Result<str, str> { if job.name == "double" { .Ok("${job.input}${job.input}") } else { .Err("a secret reason") } } }
+
+fn waiting() -> exudate.StateTable<Wishes> {
+    Wishes
+        .get("/work/{name}") { w, c =>
+            w.runs += 1
+            c.put("X-Runs", "${w.runs}")
+            c.sleep(std.time.millis(3))?
+            let two = c.work(c.path("name"), "ab")?
+            let four = c.work("double", two)?
+            c.text(four)
+        }
+        .get("/runs") { w, c => c.text("${w.runs}") }
+}
+
+test "functions wait, and run again from their start" {
+    provide { std.sys.Host, exudate.Visit = exudate.Visit.Live, exudate.Waits.Inline, Doubler, std.Log.Null, exudate.Session.Live, Wishes.Routes(exudate.shared(Wishes {}), waiting()) } {
+        let r = get("/work/double")
+        assert body(r) == "abababab"
+        // Four runs, and the header of the last one only.
+        assert r.headers == "X-Runs: 4\r\n"
+        let bad = get("/work/other")
+        assert bad.status == 502
+        assert !body(bad).contains("secret")
+    }
+}
+
+test "functions wait on the server without holding up others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let other = fork {
+                defer done.store(true, .Release)
+                bodies(talk(port, "${ask_for("/work/double")}${ask_for("/work/double")}${last_for("/runs")}"))
+            }
+            let r = provide { exudate.Visit.Live, exudate.Session.Live, Doubler, Wishes.Routes(exudate.shared(Wishes {}), waiting()) } {
+                exudate.serve_with_workers(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 1_000 }, exudate.ServeConfig {}, exudate.WorkersConfig { threads: 2 }, { _ => done.load(.Acquire) })
+            }
+            assert other.join_ok() == "abababab abababab 8"
+            assert r is .Ok(_)
+        }
+    }
+}
+
+test "run says why it cannot serve" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let taken = http.listen(0)?
+        defer std.sys.Net.close_quiet(move taken)
+        let port = std.sys.Net.local_port(taken)?
+        provide { std.Log.Null, exudate.Visit.Live, exudate.Session.Live, Doubler, exudate.Routes(visits()) } {
+            assert (try { exudate.run(port: port)?; "served" } catch { exudate.ServeError { message } => message }).starts_with("port $port: ")
+            assert (try { exudate.run_and_work(port: port)?; "served" } catch { exudate.ServeError { message } => message }).starts_with("port $port: ")
+        }
+        provide { std.Log.Null, exudate.Visit.Live, exudate.Session.Live, exudate.Routes(visits()), exudate.AtMost(.{}) } {
+            assert (try { exudate.run(port: 0)?; "served" } catch { exudate.ServeError { message } => message }) == "exudate.AtMost: set one of per_second, per_minute and per_hour"
+        }
+    }
+}
+
+fn who_and_what() -> exudate.Table {
+    exudate
+        .get("/") { c => c.text("${c.user()} ${c.session("cart") ?? "-"} ${c.language()}") }
+        .post("/") { c =>
+            c.put_session("cart", "7")
+            c.done()
+        }
+}
+
+/// The lines of the table "One line each" in the README.
+test "every feature is one line" {
+    provide {
+        std.sys.Host, exudate.Routes(who_and_what()), exudate.Etags, exudate.ReplyCache.Memory(1_000_000), exudate.Cached(ttl: 60, paths: .{ only: ["/none"] }),
+        exudate.MemoryOnce(10_000), exudate.Once(.{}), exudate.SessionsInMemory, exudate.Languages(["en", "de"], "lang"),
+        exudate.Require(.{}), exudate.Keys(exudate.keys([("ada", "key-of-ada")]), .{}), exudate.AtMost(per_minute: 60), exudate.Csrf(.{}),
+        exudate.Cors(allow_origins: ["https://app.example"]), exudate.ApiDocs(title: "Shop"), exudate.Files(folder: "no-such-folder", at: "/files"), exudate.Compress(.{}),
+        exudate.Timed("app"), exudate.Ready.Live, exudate.Health(.{}), std.Log.Null, exudate.Visit.Live, exudate.Session.Live,
+    } {
+        let r = get("/", "X-Api-Key: key-of-ada\r\nAccept-Language: de\r\nOrigin: https://app.example\r\n")
+        assert body(r) == "ada - de"
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        assert r.header("Server-Timing") is .Some(_)
+        assert get("/").status == 401
+        assert get("/livez").status == 200
+        assert get("/docs").status == 200
+        assert get("/files/none").status == 404
+    }
+}

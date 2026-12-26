@@ -1,8 +1,8 @@
 /// The short way to serve an app.
 namespace exudate
 
-/// What nearly every app provides: the host, what layers know about a request, and no log. An app that
-/// logs lists `std.sys.Host`, `exudate.Visit.Live` and `exudate.Session.Live` itself, with `log.Stderr`.
+/// What nearly every app provides: the host, what layers know about a request, and no log. To see a log,
+/// put a layer such as `log.Stderr(.{})` of Blood's `log` package behind it.
 pub bundle Usual = { std.sys.Host, std.Log.Null, exudate.Visit.Live, exudate.Session.Live }
 
 pub struct RunConfig {

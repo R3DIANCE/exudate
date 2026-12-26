@@ -126,6 +126,13 @@ pub layer Visit.Live: Visit, Waits {
         used.store(true, .Relaxed)
         desk.with { mut d => d.round.alone = true }
     }
+    fn finished() -> Vec<Waited> {
+        if !within.load(.Relaxed) { return [] }
+        desk.with { mut d =>
+            d.round.at = d.round.past.len()
+            [ p.got.clone() for p in d.round.past ]
+        }
+    }
     fn clear() {
         if !used.load(.Relaxed) { return }
         used.store(false, .Relaxed)

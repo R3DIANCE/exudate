@@ -1,0 +1,75 @@
+/// The same app twice, to see what the short way to write it costs: with functions and `run`, and with
+/// a service and every layer by its name. `main PORT`.
+namespace bench.forms
+
+@derive(std.Json)
+struct User { id: u64, verbose: bool, name: str }
+
+@derive(std.Json, exudate.kit.Valid)
+struct NewNote {
+    @exudate.kit.Valid(format: .NotBlank, max: 200)
+    title: str,
+    @exudate.kit.Valid(max: 10)
+    tags: Vec<str>,
+}
+
+@derive(std.Json)
+struct Note { id: u64, title: str, tags: Vec<str> }
+
+priv fn port() -> u16 needs { std.sys.Env } {
+    let args = std.os.args()
+    (std.num.parse_u64(if args.len() > 0 { args[0] } else { "" }) ?? 8080).to_u16()
+}
+
+namespace bench.forms.short
+
+@derive(exudate.State)
+struct Notes { made: u64 = 0 }
+
+pub fn main() fails { exudate.ServeError } {
+    provide {
+        Notes.Routes(exudate.shared(Notes {}), Notes
+            .get("/hello/{name}") { _, c => c.text("Hello, ${c.path("name")}!") }
+            .get("/users/{id}") { _, c =>
+                let id = c.number("id")?
+                c.json(bench.forms.User { id, verbose: c.query("verbose") == .Some("true"), name: "user $id" })
+            }
+            .post("/notes") { n, c =>
+                let new = c.input<bench.forms.NewNote>()?
+                n.made += 1
+                c.created(bench.forms.Note { id: n.made, title: new.title, tags: new.tags })
+            }),
+        exudate.Usual,
+    } {
+        exudate.run(port: bench.forms.port())?
+    }
+}
+
+namespace bench.forms.long
+
+@derive(http.Api)
+service Api {
+    @http.get(path: "/hello/{name}")
+    fn hello(name: str) -> str
+    @http.get(path: "/users/{id}")
+    fn user(id: u64, verbose: bool) -> bench.forms.User
+    @http.post(path: "/notes", status: 201)
+    @http.body(new)
+    fn add(new: bench.forms.NewNote) -> bench.forms.Note fails { exudate.Invalid }
+}
+
+layer ApiLive: Api needs { exudate.Visit } {
+    let made: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn hello(name: str) -> str { "Hello, $name!" }
+    fn user(id: u64, verbose: bool) -> bench.forms.User { bench.forms.User { id, verbose, name: "user $id" } }
+    fn add(new: bench.forms.NewNote) -> bench.forms.Note fails { exudate.Invalid } {
+        exudate.check(new)?
+        bench.forms.Note { id: made.fetch_add(1, .Relaxed) + 1, title: new.title.clone(), tags: new.tags.clone() }
+    }
+}
+
+pub fn main() fails { std.os.Errno, exudate.ServeError } {
+    provide { std.sys.Host, std.Log.Null, exudate.Visit.Live, ApiLive, Api.Http.App, exudate.Problems, exudate.Requests(exudate.RequestsConfig {}) } {
+        exudate.serve(bench.forms.port())?
+    }
+}

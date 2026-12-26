@@ -53,7 +53,7 @@ priv fn listed_routes(router: http.Router) -> Vec<http.EndpointContract> {
         for slot in 0..16u64 {
             let name = router.param_name(i, slot)
             if name.len() == 0 { break }
-            for hole in ["{$name...}", "{*$name}", "*$name", "{$name}"] { example = example.replace(hole, "x") }
+            for hole in ["{$name...}", "*$name", "{$name}"] { example = example.replace(hole, "x") }
             params.push(http.ParamContract { name: name.clone(), wire_name: name, location: .Path, type_name: "str", required: true })
         }
         for method in [http.Method.Get, .Post, .Put, .Patch, .Delete, .Query] {
@@ -172,8 +172,11 @@ priv fn inner(name: str, wrap: str) -> Option<str> {
     if name.starts_with(wrap) && name.ends_with(">") { .Some(name[wrap.len()..name.len() - 1].clone()) } else { .None }
 }
 
-/// OpenAPI has no wildcards: `{rest...}` becomes `{rest}`.
-priv fn plain_path(path: str) -> str { path.replace("...}", "}") }
+/// OpenAPI has no wildcards: `{rest...}` and `*rest` become `{rest}`.
+priv fn plain_path(path: str) -> str {
+    let at = std.text.find(path, "*") ?? path.len()
+    if at == path.len() { path.replace("...}", "}") } else { "${path[..at]}{${path[at + 1..]}}" }
+}
 
 priv fn quoted(s: str) -> str { std.json.encode(s) }
 

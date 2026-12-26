@@ -49,7 +49,7 @@ pub layer AlsoRoutes(move table: Table): http.App needs { http.App, Visit, Waits
         if req.route_id == http.NO_ROUTE || req.route_id < n || (req.route_id - n).to_u64() >= table.rows.len() { return http.App.handle(mut req) }
         let run = table.rows[(req.route_id - n).to_u64()].run
         let c = open_call(mut req)
-        loop { if c.over(run(mut c)) { break } }
+        if c.reply is .None { loop { if c.over(run(mut c)) { break } } }
         close_call(move c, mut req)
     }
 }
@@ -63,7 +63,7 @@ pub layer Routes(move table: Table): http.App needs { Visit, Waits, Session, std
         if http.unmatched_response(req) is .Some(r) { return r }
         let run = table.rows[req.route_id.to_u64()].run
         let c = open_call(mut req)
-        loop { if c.over(run(mut c)) { break } }
+        if c.reply is .None { loop { if c.over(run(mut c)) { break } } }
         close_call(move c, mut req)
     }
 }
@@ -190,6 +190,7 @@ pub fn exudate.internal.state_answer<S: std.Portable + std.Storable>(kept: std.s
     let run = table.rows[req.route_id.to_u64()].run
     let c = open_call(mut req)
     // Out of the lock while the function has it, because a lock cannot lend it to a stored function.
+    if c.answered() { return close_call(move c, mut req) }
     let now = kept.with_mutex { mut k => std.mem.take(mut k) }
     match move now {
         .Some(s) => {
@@ -201,13 +202,25 @@ pub fn exudate.internal.state_answer<S: std.Portable + std.Storable>(kept: std.s
     close_call(move c, mut req)
 }
 
-priv fn open_call(mut req: http.Request) -> Call needs { Visit, Session } {
+/// What a function needs to know about a request. It has a reply already when the path is not allowed.
+priv fn open_call(mut req: http.Request) -> Call needs { Visit, Waits, Session } {
+    let refusal: Option<http.Response> = .None
+    let params: Vec<str> = []
+    if req.param_count > 0 {
+        params = path_params(req) catch { http.Answered { answer } => {
+            refusal = .Some(answer)
+            []
+        } }
+    }
     Call {
         req: std.mem.replace(mut req, http.Request.from_wire(req.wire(), std.bytes.Bytes.new())),
+        params, reply: refusal,
         who: Visit.caller(), id: Visit.id(), nonce: Visit.nonce(), language: Visit.language(),
-        state: Session.swap(SessionState {}),
+        waited: Waits.finished(), state: Session.swap(SessionState {}),
     }
 }
+
+pub fn Call.answered(c: Call) -> bool { c.reply is .Some(_) }
 
 /// Whether the function is done. If it is not, it came to a wait that is over, and runs again.
 priv fn Call.over(mut c: Call, got: Result<(), Stop>) -> bool needs { Waits } {

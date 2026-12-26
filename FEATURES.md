@@ -6,7 +6,7 @@ What exudate offers for the common tasks of a web framework, and what is missing
 - **package**: Blood or one of its packages does it, and exudate works with it. A test here covers it only where the note says so.
 - **not done**: missing, with the reason.
 
-Of 117 features, 64 are done, 26 come from a package and 27 are not done.
+Of 120 features, 67 are done, 26 come from a package and 27 are not done.
 
 ## Routing
 
@@ -19,6 +19,8 @@ Of 117 features, 64 are done, 26 come from a package and 27 are not done.
 | 404, 405 and `Allow` | package | `http` |
 | HEAD and OPTIONS without own routes | package | `http` |
 | Handlers as typed functions | package | `http`: `@derive(http.Api)` on a service |
+| Handlers as plain functions | done | `exudate.get("/path") { c => .. }` in `Routes` |
+| State shared by handlers | done | `@derive(exudate.State)` |
 | Mounting apps of other frameworks | not done | There is no shared handler type to mount |
 | Host names allowed | done | `Hosts` |
 | Redirects, headers and status from handlers | package | `http.Response`, `http.With` |
@@ -37,6 +39,7 @@ Of 117 features, 64 are done, 26 come from a package and 27 are not done.
 | Exception filters | done | `Problems`, and `http.Status` on your errors |
 | Request-scoped and lazy providers | not done | Layers live as long as the server; `Visit` holds what belongs to a request |
 | Lifecycle events, clean shutdown | package | `http.serve_on_signals` and `defer` in layers. `Ready` tells load balancers |
+| Usual parts in one line | done | `Usual` and `run` |
 | Macros on routes | not done | Blood derives code from types instead |
 | CQRS and sagas | not done | Only the parts: `Feed`, jobs and `exudate.data.step` |
 | Discovery and reflection | not done | Blood has no runtime reflection |
@@ -73,7 +76,7 @@ Of 117 features, 64 are done, 26 come from a package and 27 are not done.
 | Content-Security-Policy with a nonce | done | `Requests`, `Visit.nonce` |
 | CORS | done | `Cors` |
 | CSRF | done | `Csrf` |
-| Rate limits | done | `Limit` |
+| Rate limits | done | `AtMost`, or `Limit` with your own `Rate` |
 | Filter by address | done | `Addresses` |
 | Address of the client behind a proxy | done | `ClientAddress` |
 | Bearer tokens | package | `http`: `req.bearer()` |
@@ -137,7 +140,7 @@ Of 117 features, 64 are done, 26 come from a package and 27 are not done.
 
 | Feature | Here | How, or why not |
 | --- | --- | --- |
-| OpenAPI 3.1 | done | `ApiDocs`. Without the fields of types |
+| OpenAPI 3.1 | done | `ApiDocs`. Without the fields of types; for functions also without their queries and bodies |
 | Page with the docs | done | `ApiDocs` |
 | `llms.txt` | done | `ApiDocs` |
 | Typed client | package | `http`: `Notes.Http.Client`. A test runs it through a stack |

@@ -11,6 +11,8 @@ pub struct Stop { pub status: u16 }
 /// a route needs.
 pub struct Call {
     pub req: http.Request,
+    /// What stands in the path, decoded.
+    priv params: Vec<str> = [],
     priv who: Option<Caller> = .None,
     priv id: str = "",
     priv nonce: str = "",
@@ -28,10 +30,11 @@ pub struct Call {
     priv no_session: bool = false,
 }
 
-/// The part of the path that `{name}` stands for.
+/// The part of the path that `{name}` stands for. A path that hides a slash, `..` or a control character
+/// in it never gets here: it is answered with 400 or 404, as for typed services.
 pub fn Call.path(c: Call, name: str) -> str {
     let slot = slot_of(c.req.pattern, name) catch { NoSlot {} => return "" }
-    c.req.param(slot) ?? ""
+    if slot < c.params.len() { c.params[slot].clone() } else { "" }
 }
 
 /// The same as a whole number. Anything else is answered with 404.
@@ -39,15 +42,11 @@ pub fn Call.number(c: Call, name: str) -> Result<u64, Stop> {
     .Ok(std.num.parse_u64(c.path(name)) catch { _ => return .Err(c.no(404)) })
 }
 
-/// A value of the query: `page` in `/notes?page=2`.
-pub fn Call.query(c: Call, name: str) -> Option<str> {
-    found_in(http.Form.parse(std.text.from_utf8_lossy(c.req.query())), name)
-}
+/// A value of the query: `page` in `/notes?page=2`. The first one, when there are several.
+pub fn Call.query(c: Call, name: str) -> Option<str> { field_of(c.req.query(), name) }
 
 /// A field of a form the client sent.
-pub fn Call.form(c: Call, name: str) -> Option<str> {
-    found_in(http.Form.parse(std.text.from_utf8_lossy(c.req.body_bytes())), name)
-}
+pub fn Call.form(c: Call, name: str) -> Option<str> { field_of(c.req.body_bytes(), name) }
 
 pub fn Call.header(c: Call, name: str) -> Option<str> { c.req.header(name) }
 pub fn Call.cookie(c: Call, name: str) -> Option<str> { http.Cookie.get(c.req.header("Cookie") ?? "", name) }
@@ -189,7 +188,7 @@ pub fn Call.found<T>(c: Call, move value: Option<T>) -> Result<T, Stop> {
 
 priv struct NoSlot {}
 
-/// The place of `{name}` among the parameters of a pattern.
+/// The place of `{name}`, `{name...}` or `*name` among the parameters of a pattern.
 priv fn slot_of(pattern: str, name: str) -> u64 fails { NoSlot } {
     let b: [u8] = pattern
     let n: [u8] = name
@@ -197,10 +196,9 @@ priv fn slot_of(pattern: str, name: str) -> u64 fails { NoSlot } {
     let i: u64 = 0
     while i < b.len {
         if b[i] == '{' || b[i] == '*' {
-            let from = if b[i] == '{' && i + 1 < b.len && b[i + 1] == '*' { i + 2 } else { i + 1 }
-            let end = from
-            while end < b.len && b[end] != '}' && b[end] != '/' { end += 1 }
-            if same(b[from..end], n) { return slot }
+            let end = i + 1
+            while end < b.len && b[end] != '}' && b[end] != '/' && b[end] != '.' { end += 1 }
+            if same(b[i + 1..end], n) { return slot }
             slot += 1
             i = end
         }
@@ -209,7 +207,28 @@ priv fn slot_of(pattern: str, name: str) -> u64 fails { NoSlot } {
     fail NoSlot {}
 }
 
-priv fn found_in(pairs: Vec<(str, str)>, name: str) -> Option<str> {
-    for i in 0..pairs.len() { if pairs[i].0 == name { return .Some(pairs[i].1.clone()) } }
+/// Decodes what stands in the path, by the rules of Blood's typed services.
+priv fn path_params(req: http.Request) -> Vec<str> fails { http.Answered } {
+    let out: Vec<str> = []
+    let n = req.param_count.to_u64()
+    let star = req.pattern.contains("*") || req.pattern.contains("...")
+    for i in 0..n { out.push(http.internal.path_param<str>(req, 0, i, if star && i + 1 == n { .Wildcard } else { .SegmentStrict })?) }
+    out
+}
+
+/// The first field called `name` in `a=1&b=2`. Only that one is decoded.
+priv fn field_of(text: [u8], name: str) -> Option<str> {
+    let n: [u8] = name
+    let from: u64 = 0
+    while from < text.len {
+        let end = std.bytes.find_byte(text, from, text.len, '&')
+        let eq = std.bytes.find_byte(text, from, end, '=')
+        let key = text[from..eq]
+        if key == n || std.bytes.find_byte2(key, 0, key.len, '%', '+') < key.len {
+            let pair = http.Form.parse(std.text.from_utf8_lossy(text[from..end]))
+            if pair.len() == 1 && pair[0].0 == name { return .Some(pair[0].1.clone()) }
+        }
+        from = end + 1
+    }
     .None
 }
