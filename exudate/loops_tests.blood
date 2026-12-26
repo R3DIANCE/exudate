@@ -164,8 +164,8 @@ fn talk_on(port: u16, text: str, ms: u64) -> str needs { std.sys.Net, std.sys.Cl
 
 test "a refusal reaches a client that goes on sending" {
     provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
-        // The server waits 100 ms for more, and 1,500 in all.
-        let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 100, config: http.Config { linger_ms: 100 } }
+        // The server waits 200 ms for more, and a second in all, but not for two at once.
+        let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 100, max_conns: 8, config: http.Config { linger_ms: 200 } }
         let wrong = with_options(options, exudate.ServeConfig {}, 0, { port =>
             let wrong: Vec<str> = []
             same(mut wrong, talk_on(port, "GET /${"x".repeat(100_000)}", 600), "sent 414")
@@ -173,7 +173,13 @@ test "a refusal reaches a client that goes on sending" {
             let from = std.sys.Clock.now()
             yes(mut wrong, talk_on(port, "GET /${"x".repeat(100_000)}", 8_000).starts_with("cut"), "it goes on for ever")
             let took = (std.sys.Clock.now() - from) / 1_000_000
-            yes(mut wrong, took > 1_300 && took < 5_000, "cut after $took ms")
+            yes(mut wrong, took > 900 && took < 4_000, "cut after $took ms")
+            scope {
+                let a = fork { talk_on(port, "GET /${"x".repeat(100_000)}", 600) }
+                let b = fork { talk_on(port, "GET /${"x".repeat(100_000)}", 600) }
+                let all: Vec<str> = [a.join_ok(), b.join_ok()]
+                yes(mut wrong, all.contains("sent 414") && (all[0].starts_with("cut") || all[1].starts_with("cut")), "two at once: ${std.text.join(all, ", ")}")
+            }
             wrong
         })?
         assert wrong == []
