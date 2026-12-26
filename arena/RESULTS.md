@@ -2,41 +2,41 @@
 
 **A local ranking, not an official result.** exudate is not submitted to [HttpArena](https://www.http-arena.com). Its scripts, load generators and scoring formula ran here on small machines, with 14 entries of its published ranking, exudate and Blood servers proposed to it. Not run: every other entry.
 
-## exudate 0.2.0, 26 December 2026
+## exudate 0.3.0, 26 December 2026
 
-exudate comes 8th of 17 with 4,853 of 7,000 points. 0.1.1 was 12th. In the eight profiles without TLS, which are all it can serve, it is 6th.
+exudate comes 8th of 17 with 5,038 of 7,000 points, 20 points behind the 7th. 0.2.0 was 8th with 4,853, 0.1.1 was 12th. In the eight profiles without TLS, which are all it can serve, it is 5th; 0.2.0 was 6th.
 
-Median of three rounds. 0.1.1, 0.2.0 and blood-http shared one runner per profile:
+Median of three rounds. All of a row shared one runner:
 
-| Profile | 0.1.1 | 0.2.0 | blood-http | Best |
+| Profile | 0.2.0 | 0.3.0 | blood-http | Best |
 | --- | --- | --- | --- | --- |
-| baseline, requests/s | 162,718 | 184,004 | 203,643 | 205,534 |
-| limited-conn, requests/s | 117,894 | 123,641 | 119,372 | 124,045 |
-| async, requests/s | 190 | 96,127 | 96,285 | 98,459 |
-| latency-10k, us CPU/request | 48.2 | 37.7 | 31.2 | 30.0 |
-| latency-1m, us CPU/request | 26.9 | 21.6 | 16.1 | 14.8 |
-| connections-1m, us CPU/request | 37.7 | 20.1 | 16.1 | 16.1 |
-| connections-1m, MiB | 260 | 137 | 122 | 121 |
-| json, requests/s | 10,395 | 11,051 | 30,530 | 30,530 |
-| json-comp at 128, requests/s | 20,680 | 22,264 | not served | 63,316 |
+| baseline, requests/s | 246,877 | 247,709 | 278,611 | 279,012 |
+| limited-conn, requests/s | 120,475 | 120,996 | 117,628 | 122,065 |
+| async, requests/s | 96,793 | 96,992 | 96,945 | 98,676 |
+| json, requests/s | 8,170 | 21,790 | 23,640 | 23,640 |
+| json-comp at 128, requests/s | 25,294 | 48,717 | not served | 68,668 |
+| latency-10k, us CPU/request | 26.1 | 26.5 | 20.4 | 20.0 |
+| latency-1m, us CPU/request | 12.5 | 12.5 | 10.6 | 10.6 |
+| connections-1m, us CPU/request | 20.3 | 20.3 | 16.7 | 16.4 |
+| connections-1m, MiB | 138 | 138 | 123 | 121 |
 
-exudate is within the spread of blood-http in async, ahead of it in limited-conn, and behind it in the others.
+0.3.0 is faster in `json` and `json-comp`, and the same within the spread in the others. Against blood-http it is ahead in limited-conn, equal in async, and behind in the rest.
 
 What limits it now:
 
 - `json-tls` and `8gbit` are not served. They need TLS, and Blood's `tls` refuses HttpArena's certificate. They hold 1,500 of the 7,000 points.
-- `json` and `json-comp` take almost three times the processor time of the fastest.
-- `baseline` and the latency profiles: exudate does more work of its own per request, over half of it in Blood's `http` parser and dispatch.
+- `baseline` is 11% behind the fastest, and the latency profiles take 18 to 30% more processor time than blood-http. exudate does more work of its own per request, over half of it in Blood's `http` parser and dispatch.
+- `connections-1m` takes 15 MiB more memory than blood-http, about half a kilobyte per connection.
 
 ### How it was measured
 
-- [Run 51873004306](https://github.com/R3DIANCE/exudate/actions/runs/51873004306), exudate 3913e88fc4696c4b3dd52b38cb32034169040437, whose library code is that of 0.2.0. HttpArena, its published results (all as of 23 December 2026) and the two pull requests are pinned in [pins.env](pins.env).
+- [Run 51948172084](https://github.com/R3DIANCE/exudate/actions/runs/51948172084), exudate f46f30b, whose library code is that of 0.3.0. HttpArena, its published results (all as of 23 December 2026) and the two pull requests are pinned in [pins.env](pins.env).
 - `json-tls` and `8gbit` were not repeated: the other entries' numbers come from [run 51850815406](https://github.com/R3DIANCE/exudate/actions/runs/51850815406).
 - Each profile ran on one runner with 4 hardware threads: 2 for the server and 2 for the load, each pair one core. All entries of a profile shared the runner, the limits and the pinning. Different profiles had different processors, so compare only within a table.
 - Three rounds, in an order that changed each time. Each round is the better of two measurements, or one for connections-1m. The tables show the median of the rounds.
 - HttpArena uses 64 threads for the server, so connections and fixed rates are 1/32 of its own: 128 connections for 4,096, 31,250 for a million.
 - No entry had an answer other than 2xx.
-- In limited-conn the leaders used only 161 to 188% of 200% processor. There the load generator is part of the limit.
+- In limited-conn the leaders used only 162 to 184% of 200% processor. There the load generator is part of the limit.
 - async cannot exceed 100,000 requests/s: 1,000 connections that each wait 10 ms.
 - `json` weighs nothing in the score yet.
 
@@ -60,7 +60,7 @@ Each was compared in the same job.
 
 ### What 0.3.0 adds
 
-The points and tables on this page are those of 0.2.0. Since then, each measured in one job with what it is compared to:
+Each measured in one job with what it is compared to:
 
 | Change | Before | After | blood-http |
 | --- | --- | --- | --- |
@@ -83,249 +83,249 @@ At 341 KB 0.3.0 gives up 13% of the throughput for a quarter less p99: clients t
 
 ### What it says about the published ranking
 
-The order of the 14 entries that are also published agrees well. The place itself does not carry over well: left out and then predicted from the others, an entry lands 9 to 13 places off in the median and up to 36.
+The order of the 14 entries that are also published agrees well. The place itself does not carry over well: left out and then predicted from the others, an entry lands 10 places off in the median and up to 37.
 
-**Estimate, not an official result:** exudate would come between place 21 and 43 of 167, and with the largest error seen between 14 and 52.
+**Estimate, not an official result:** exudate would come between place 19 and 41 of 167, and with the largest error seen between 14 and 51.
 
 ### Points
 
 | Place | Entry | Score | baseline | limited-conn | async | latency-10k | latency-1m | connections-1m | json | json-comp | json-tls | 8gbit | Published place |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | valk | 6705 | 926 | 997 | 991 | 899 | 872 | 915 | 827 | 1000 | 982 | 1000 | 2 |
-| 2 | necronomicon | 6669 | 902 | 970 | 991 | 983 | 957 | 992 | 631 | 923 | 979 | 894 | 1 |
-| 3 | blood | 6521 | 925 | 972 | 986 | 1000 | 1000 | 998 | 959 | 860 | 969 | 725 | - |
-| 4 | viltrum | 6317 | 884 | 987 | 1000 | 905 | 827 | 938 | 546 | 854 | 971 | 728 | 3 |
-| 5 | blood-http | 6174 | 1000 | 962 | 978 | 973 | 938 | 1000 | 1000 | - | 1000 | 778 | - |
-| 6 | ntex | 5904 | 839 | 1000 | 915 | 882 | 803 | 789 | 417 | 443 | 941 | 826 | 12 |
-| 7 | actix | 5027 | 597 | 717 | 814 | 852 | 768 | 727 | - | 281 | 848 | 798 | 28 |
-| 8 | **exudate** | 4853 | 904 | 997 | 976 | 898 | 837 | 920 | 362 | 379 | - | - | - |
-| 9 | bun | 4836 | 447 | 629 | 925 | 731 | 690 | 870 | - | 714 | 842 | 602 | 26 |
-| 10 | fiber | 3969 | 539 | 712 | 601 | 659 | 629 | 619 | - | 223 | 471 | 507 | 37 |
-| 11 | axum | 3854 | 460 | 614 | 801 | 802 | 702 | - | - | 188 | 737 | 765 | 84 |
-| 12 | hono-bun | 3436 | 360 | 530 | 754 | 679 | 623 | - | - | 434 | 730 | 559 | 94 |
-| 13 | gin | 2274 | 269 | 379 | 488 | 562 | 468 | - | 80 | 153 | 332 | 381 | 118 |
-| 14 | go-stdlib | 2224 | 263 | 376 | 491 | 561 | 488 | - | - | 216 | 311 | 423 | 124 |
-| 15 | fastify | 1774 | 138 | 150 | 449 | 572 | 200 | - | - | 49 | 468 | 393 | 111 |
-| 16 | express | 1223 | 88 | 105 | 220 | 471 | 49 | - | 105 | 55 | 299 | 373 | 126 |
-| 17 | fastapi | 753 | 41 | 62 | 68 | 371 | 9 | - | - | 53 | 63 | 333 | 143 |
+| 1 | valk | 6739 | 935 | 994 | 992 | 874 | 955 | 913 | 831 | 1000 | 982 | 1000 | 2 |
+| 2 | necronomicon | 6678 | 891 | 958 | 991 | 1000 | 966 | 991 | 634 | 959 | 979 | 894 | 1 |
+| 3 | blood | 6483 | 899 | 967 | 987 | 989 | 1000 | 1000 | 935 | 851 | 969 | 725 | - |
+| 4 | viltrum | 6378 | 885 | 980 | 1000 | 916 | 950 | 933 | 538 | 868 | 971 | 728 | 3 |
+| 5 | blood-http | 6208 | 1000 | 964 | 982 | 980 | 990 | 998 | 1000 | - | 1000 | 778 | - |
+| 6 | ntex | 5929 | 816 | 1000 | 917 | 866 | 886 | 795 | 407 | 457 | 941 | 826 | 12 |
+| 7 | actix | 5058 | 599 | 713 | 822 | 829 | 855 | 729 | - | 264 | 848 | 798 | 28 |
+| 8 | **exudate** | 5038 | 889 | 991 | 983 | 864 | 918 | 922 | 922 | 724 | - | - | - |
+| 9 | bun | 4963 | 481 | 655 | 946 | 722 | 820 | 868 | - | 695 | 842 | 602 | 26 |
+| 10 | fiber | 4061 | 525 | 710 | 647 | 628 | 758 | 620 | - | 245 | 471 | 507 | 37 |
+| 11 | axum | 3968 | 495 | 627 | 816 | 806 | 805 | - | - | 182 | 737 | 765 | 84 |
+| 12 | hono-bun | 3588 | 421 | 540 | 815 | 653 | 754 | - | - | 369 | 730 | 559 | 94 |
+| 13 | gin | 2442 | 297 | 383 | 553 | 533 | 611 | - | 76 | 178 | 332 | 381 | 118 |
+| 14 | go-stdlib | 2392 | 302 | 383 | 564 | 536 | 612 | - | - | 235 | 311 | 423 | 124 |
+| 15 | fastify | 2040 | 175 | 157 | 491 | 488 | 644 | - | - | 50 | 468 | 393 | 111 |
+| 16 | express | 1274 | 95 | 109 | 237 | 414 | 151 | - | 103 | 55 | 299 | 373 | 126 |
+| 17 | fastapi | 754 | 48 | 64 | 71 | 331 | 18 | - | - | 67 | 63 | 333 | 143 |
 
-Without the TLS profiles, with 0.1.1 and the tuned variant of blood-http. Points are relative to the best entry present, so they differ a little:
+Without the TLS profiles, with 0.2.0 and the tuned variant of blood-http. Points are relative to the best entry present, so they differ a little:
 
 | Place | Entry | Score | baseline | limited-conn | async | latency-10k | latency-1m | connections-1m | json | json-comp | Published place |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | blood | 5303 | 916 | 972 | 986 | 1000 | 1000 | 998 | 959 | 860 | - |
-| 2 | necronomicon | 5277 | 893 | 970 | 991 | 983 | 957 | 992 | 631 | 923 | 1 |
-| 3 | valk | 5206 | 918 | 997 | 991 | 899 | 872 | 915 | 827 | 1000 | 2 |
-| 4 | viltrum | 5095 | 876 | 987 | 1000 | 905 | 828 | 938 | 546 | 854 | 3 |
-| 5 | blood-http-tuned | 4901 | 1000 | 959 | 980 | 940 | 983 | 1000 | 985 | - | - |
-| 6 | blood-http | 4887 | 991 | 962 | 978 | 973 | 938 | 1000 | 1000 | - | - |
-| 7 | **exudate 0.2.0** | 4845 | 895 | 997 | 976 | 898 | 838 | 919 | 362 | 379 | - |
-| 8 | ntex | 4600 | 831 | 1000 | 915 | 882 | 804 | 789 | 417 | 443 | 12 |
-| 9 | bun | 3836 | 442 | 629 | 925 | 731 | 692 | 870 | - | 714 | 26 |
-| 10 | actix | 3800 | 592 | 717 | 814 | 852 | 769 | 727 | - | 281 | 28 |
-| 11 | exudate 0.1.1 | 3408 | 792 | 950 | 2 | 790 | 750 | 717 | 340 | 353 | - |
-| 12 | fiber | 3222 | 534 | 712 | 601 | 659 | 631 | 619 | - | 223 | 37 |
-| 13 | axum | 2717 | 456 | 614 | 801 | 802 | 704 | - | - | 188 | 84 |
-| 14 | hono-bun | 2510 | 357 | 530 | 754 | 679 | 624 | - | - | 434 | 94 |
-| 15 | gin | 1725 | 266 | 379 | 488 | 562 | 469 | - | 80 | 153 | 118 |
-| 16 | go-stdlib | 1673 | 261 | 376 | 491 | 561 | 490 | - | - | 216 | 124 |
-| 17 | fastify | 1146 | 137 | 150 | 449 | 572 | 200 | - | - | 49 | 111 |
-| 18 | express | 700 | 87 | 105 | 220 | 471 | 49 | - | 105 | 55 | 126 |
-| 19 | fastapi | 388 | 41 | 62 | 68 | 371 | 9 | - | - | 53 | 143 |
+| 1 | necronomicon | 5290 | 890 | 958 | 991 | 1000 | 966 | 989 | 634 | 959 | 1 |
+| 2 | blood | 5269 | 898 | 967 | 987 | 989 | 1000 | 997 | 935 | 851 | - |
+| 3 | valk | 5244 | 934 | 994 | 992 | 874 | 955 | 911 | 831 | 1000 | 2 |
+| 4 | viltrum | 5161 | 883 | 980 | 1000 | 916 | 950 | 931 | 538 | 868 | 3 |
+| 5 | **exudate 0.3.0** | 5034 | 888 | 991 | 983 | 864 | 918 | 919 | 922 | 724 | - |
+| 6 | blood-http-tuned | 4928 | 1000 | 959 | 984 | 983 | 986 | 1000 | 986 | - | - |
+| 7 | blood-http | 4925 | 999 | 964 | 982 | 980 | 990 | 996 | 1000 | - | - |
+| 8 | exudate 0.2.0 | 4877 | 885 | 987 | 981 | 872 | 921 | 923 | 346 | 409 | - |
+| 9 | ntex | 4629 | 815 | 1000 | 917 | 866 | 886 | 792 | 407 | 457 | 12 |
+| 10 | bun | 3964 | 480 | 655 | 946 | 722 | 820 | 866 | - | 695 | 26 |
+| 11 | actix | 3833 | 598 | 713 | 822 | 829 | 855 | 727 | - | 264 | 28 |
+| 12 | fiber | 3316 | 525 | 710 | 647 | 628 | 758 | 619 | - | 245 | 37 |
+| 13 | axum | 2834 | 494 | 627 | 816 | 806 | 805 | - | - | 182 | 84 |
+| 14 | hono-bun | 2663 | 420 | 540 | 815 | 653 | 754 | - | - | 369 | 94 |
+| 15 | gin | 1894 | 297 | 383 | 553 | 533 | 611 | - | 76 | 178 | 118 |
+| 16 | go-stdlib | 1843 | 301 | 383 | 564 | 536 | 612 | - | - | 235 | 124 |
+| 17 | fastify | 1413 | 174 | 157 | 491 | 488 | 644 | - | - | 50 | 111 |
+| 18 | express | 752 | 95 | 109 | 237 | 414 | 151 | - | 103 | 55 | 126 |
+| 19 | fastapi | 390 | 48 | 64 | 71 | 331 | 18 | - | - | 67 | 143 |
 
 ### Measured, median of the rounds (lowest to highest)
 
-**baseline**, AMD EPYC 7763 64-Core Processor, server on threads 0,1, load on 2,3
+**baseline**, AMD EPYC 9V74 80-Core Processor, server on threads 0,1, load on 2,3
 
 | Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| blood-http-tuned | 128 | 205,534 (205,312 to 208,685) | 187% | - | 809 us (795 to 963) | 4 | 0 | 3 |
-| blood-http | 128 | 203,643 (203,361 to 205,989) | 187% | - | 796 us (793 to 874) | 4 | 0 | 3 |
-| valk | 128 | 188,610 (188,268 to 199,148) | 189% | - | 861 us (860 to 881) | 11 | 0 | 3 |
-| blood | 128 | 188,371 (188,277 to 188,624) | 188% | - | 925 us (842 to 935) | 2 | 0 | 3 |
-| **exudate 0.2.0** | 128 | 184,004 (182,326 to 184,111) | 189% | - | 888 us (876 to 895) | 3 | 0 | 3 |
-| necronomicon | 128 | 183,589 (183,516 to 185,975) | 189% | - | 1,330 us (1,320 to 1,400) | 6 | 0 | 3 |
-| viltrum | 128 | 180,121 (179,863 to 195,961) | 189% | - | 1,360 us (1,240 to 1,430) | 4 | 0 | 3 |
-| ntex | 128 | 170,773 (170,399 to 173,585) | 190% | - | 1,040 us (935 to 1,050) | 18 | 0 | 3 |
-| exudate 0.1.1 | 128 | 162,718 (155,158 to 170,027) | 190% | - | 1,210 us (1,160 to 1,290) | 3 | 0 | 3 |
-| actix | 128 | 121,614 (121,104 to 122,406) | 194% | - | 1,800 us (1,780 to 1,810) | 18 | 0 | 3 |
-| fiber | 128 | 109,709 (109,352 to 110,490) | 194% | - | 2,600 us (2,320 to 3,720) | 10 | 0 | 3 |
-| axum | 128 | 93,647 (93,076 to 96,015) | 197% | - | 2,860 us (2,830 to 2,910) | 5 | 0 | 3 |
-| bun | 128 | 90,935 (90,218 to 96,703) | 198% | - | 2,330 us (2,270 to 2,710) | 29 | 0 | 3 |
-| hono-bun | 128 | 73,285 (73,231 to 74,715) | 200% | - | 3,100 us (3,010 to 3,740) | 32 | 0 | 3 |
-| gin | 128 | 54,722 (54,535 to 56,144) | 198% | - | 7,220 us (7,120 to 7,270) | 11 | 0 | 3 |
-| go-stdlib | 128 | 53,560 (53,225 to 53,562) | 198% | - | 7,200 us (7,150 to 7,290) | 10 | 0 | 3 |
-| fastify | 128 | 28,108 (27,967 to 28,342) | 194% | - | 7,770 us (7,630 to 7,790) | 128 | 0 | 3 |
-| express | 128 | 17,841 (17,712 to 18,159) | 194% | - | 27,200 us (26,000 to 29,700) | 288 | 0 | 3 |
-| fastapi | 128 | 8,421 (8,409 to 8,525) | 192% | - | 28,700 us (28,700 to 29,800) | 360 | 0 | 3 |
+| blood-http-tuned | 128 | 279,012 (278,017 to 279,502) | 180% | - | 588 us (582 to 617) | 4 | 0 | 3 |
+| blood-http | 128 | 278,611 (276,338 to 279,237) | 188% | - | 598 us (592 to 651) | 4 | 0 | 3 |
+| valk | 128 | 260,564 (257,415 to 261,934) | 187% | - | 630 us (625 to 639) | 10 | 0 | 3 |
+| blood | 128 | 250,468 (249,034 to 251,014) | 186% | - | 659 us (645 to 691) | 2 | 0 | 3 |
+| necronomicon | 128 | 248,328 (247,388 to 261,423) | 189% | - | 1,090 us (1,050 to 1,130) | 5 | 0 | 3 |
+| **exudate 0.3.0** | 128 | 247,709 (247,601 to 248,056) | 190% | - | 642 us (640 to 667) | 3 | 0 | 3 |
+| exudate 0.2.0 | 128 | 246,877 (246,455 to 247,591) | 190% | - | 645 us (643 to 660) | 3 | 0 | 3 |
+| viltrum | 128 | 246,439 (244,613 to 247,605) | 190% | - | 977 us (969 to 1,080) | 4 | 0 | 3 |
+| ntex | 128 | 227,316 (226,078 to 227,619) | 189% | - | 693 us (693 to 698) | 19 | 0 | 3 |
+| actix | 128 | 166,833 (165,548 to 168,046) | 195% | - | 1,310 us (1,300 to 1,310) | 17 | 0 | 3 |
+| fiber | 128 | 146,409 (146,058 to 146,703) | 197% | - | 1,790 us (1,730 to 1,860) | 9 | 0 | 3 |
+| axum | 128 | 137,861 (137,719 to 139,998) | 196% | - | 1,980 us (1,950 to 2,080) | 6 | 0 | 3 |
+| bun | 128 | 133,956 (131,242 to 140,369) | 193% | - | 1,720 us (1,660 to 3,770) | 32 | 0 | 3 |
+| hono-bun | 128 | 117,239 (112,498 to 118,011) | 196% | - | 1,850 us (1,710 to 1,890) | 33 | 0 | 3 |
+| go-stdlib | 128 | 84,026 (82,050 to 84,900) | 197% | - | 4,600 us (4,580 to 4,760) | 9 | 0 | 3 |
+| gin | 128 | 82,822 (80,726 to 86,902) | 194% | - | 4,970 us (4,680 to 5,040) | 11 | 0 | 3 |
+| fastify | 128 | 48,672 (47,265 to 49,884) | 182% | - | 4,300 us (4,290 to 4,730) | 128 | 0 | 3 |
+| express | 128 | 26,497 (25,933 to 27,757) | 193% | - | 24,500 us (20,400 to 25,500) | 286 | 0 | 3 |
+| fastapi | 128 | 13,318 (12,774 to 13,360) | 189% | - | 19,200 us (17,100 to 19,300) | 359 | 0 | 3 |
 
 **limited-conn**, AMD EPYC 7763 64-Core Processor, server on threads 0,1, load on 2,3
 
 | Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ntex | 128 | 124,045 (123,607 to 124,906) | 188% | - | 1,740 us (1,640 to 1,790) | 23 | 0 | 3 |
-| valk | 128 | 123,714 (123,697 to 124,102) | 184% | - | 1,580 us (1,510 to 1,610) | 15 | 0 | 3 |
-| **exudate 0.2.0** | 128 | 123,641 (122,498 to 123,656) | 183% | - | 1,380 us (1,320 to 1,470) | 4 | 0 | 3 |
-| viltrum | 128 | 122,484 (121,244 to 125,188) | 178% | - | 1,380 us (1,370 to 1,450) | 5 | 0 | 3 |
-| blood | 128 | 120,554 (119,588 to 124,272) | 169% | - | 1,390 us (1,350 to 1,460) | 3 | 0 | 3 |
-| necronomicon | 128 | 120,264 (119,500 to 120,477) | 166% | - | 1,490 us (1,470 to 1,500) | 6 | 0 | 3 |
-| blood-http | 128 | 119,372 (118,670 to 121,951) | 162% | - | 1,460 us (1,430 to 1,530) | 5 | 0 | 3 |
-| blood-http-tuned | 128 | 118,961 (118,658 to 119,790) | 161% | - | 1,550 us (1,460 to 1,780) | 5 | 0 | 3 |
-| exudate 0.1.1 | 128 | 117,894 (117,392 to 117,918) | 188% | - | 13,900 us (12,900 to 15,400) | 3 | 0 | 3 |
-| actix | 128 | 88,991 (88,118 to 89,008) | 192% | - | 3,360 us (3,240 to 3,480) | 20 | 0 | 3 |
-| fiber | 128 | 88,332 (87,604 to 88,707) | 192% | - | 4,550 us (4,320 to 4,690) | 20 | 0 | 3 |
-| bun | 128 | 78,053 (77,979 to 78,689) | 192% | - | 4,880 us (4,530 to 5,270) | 30 | 0 | 3 |
-| axum | 128 | 76,163 (75,029 to 76,431) | 193% | - | 3,830 us (3,820 to 3,880) | 7 | 0 | 3 |
-| hono-bun | 128 | 65,745 (64,670 to 65,905) | 195% | - | 5,990 us (5,590 to 6,150) | 32 | 0 | 3 |
-| gin | 128 | 46,994 (46,480 to 47,593) | 195% | - | 8,280 us (8,250 to 8,470) | 11 | 0 | 3 |
-| go-stdlib | 128 | 46,608 (45,990 to 47,118) | 195% | - | 8,060 us (7,940 to 8,260) | 10 | 0 | 3 |
-| fastify | 128 | 18,654 (18,594 to 18,757) | 194% | - | 64,600 us (64,600 to 65,200) | 225 | 0 | 3 |
-| express | 128 | 13,062 (12,973 to 13,664) | 193% | - | 101,700 us (99,000 to 101,700) | 280 | 0 | 3 |
-| fastapi | 128 | 7,699 (7,626 to 7,803) | 191% | - | 114,000 us (112,400 to 115,200) | 378 | 0 | 3 |
+| ntex | 128 | 122,065 (121,653 to 122,191) | 188% | - | 1,760 us (1,680 to 1,780) | 21 | 0 | 3 |
+| valk | 128 | 121,321 (120,977 to 123,364) | 184% | - | 1,530 us (1,500 to 1,680) | 14 | 0 | 3 |
+| **exudate 0.3.0** | 128 | 120,996 (120,342 to 121,312) | 181% | - | 1,440 us (1,400 to 2,030) | 4 | 0 | 3 |
+| exudate 0.2.0 | 128 | 120,475 (120,128 to 120,511) | 183% | - | 1,400 us (1,380 to 1,450) | 4 | 0 | 3 |
+| viltrum | 128 | 119,610 (119,489 to 119,843) | 178% | - | 1,450 us (1,430 to 1,510) | 5 | 0 | 3 |
+| blood | 128 | 118,060 (117,844 to 121,529) | 170% | - | 1,420 us (1,410 to 1,620) | 3 | 0 | 3 |
+| blood-http | 128 | 117,628 (117,566 to 118,418) | 162% | - | 1,470 us (1,460 to 1,660) | 5 | 0 | 3 |
+| blood-http-tuned | 128 | 117,032 (116,232 to 117,533) | 160% | - | 1,550 us (1,500 to 1,700) | 5 | 0 | 3 |
+| necronomicon | 128 | 116,915 (116,700 to 117,197) | 165% | - | 1,540 us (1,460 to 1,580) | 6 | 0 | 3 |
+| actix | 128 | 87,012 (86,224 to 88,321) | 191% | - | 3,610 us (3,610 to 3,720) | 19 | 0 | 3 |
+| fiber | 128 | 86,684 (86,502 to 86,885) | 192% | - | 4,650 us (4,580 to 4,660) | 21 | 0 | 3 |
+| bun | 128 | 79,931 (78,951 to 79,998) | 192% | - | 4,720 us (4,570 to 4,850) | 30 | 0 | 3 |
+| axum | 128 | 76,501 (76,016 to 76,749) | 194% | - | 3,800 us (3,790 to 3,820) | 7 | 0 | 3 |
+| hono-bun | 128 | 65,885 (65,397 to 65,982) | 195% | - | 5,730 us (5,600 to 5,740) | 33 | 0 | 3 |
+| gin | 128 | 46,788 (46,618 to 47,524) | 193% | - | 8,370 us (8,250 to 8,550) | 11 | 0 | 3 |
+| go-stdlib | 128 | 46,710 (46,440 to 47,000) | 194% | - | 8,080 us (8,050 to 8,230) | 10 | 0 | 3 |
+| fastify | 128 | 19,105 (18,751 to 19,207) | 194% | - | 64,300 us (63,400 to 68,300) | 224 | 0 | 3 |
+| express | 128 | 13,292 (13,284 to 13,921) | 194% | - | 99,100 us (95,400 to 102,300) | 284 | 0 | 3 |
+| fastapi | 128 | 7,772 (7,731 to 7,823) | 192% | - | 112,900 us (112,300 to 113,700) | 378 | 0 | 3 |
 
 **async**, AMD EPYC 7763 64-Core Processor, server on threads 0,1, load on 2,3
 
 | Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| viltrum | 1000 | 98,459 (98,093 to 98,497) | 167% | - | 11,900 us (11,700 to 12,300) | 8 | 0 | 3 |
-| necronomicon | 1000 | 97,583 (97,388 to 97,615) | 116% | - | 11,500 us (11,500 to 11,800) | 8 | 0 | 3 |
-| valk | 1000 | 97,524 (97,388 to 97,669) | 121% | - | 11,400 us (11,400 to 11,700) | 15 | 0 | 3 |
-| blood | 1000 | 97,097 (96,719 to 97,174) | 113% | - | 11,500 us (11,400 to 11,900) | 5 | 0 | 3 |
-| blood-http-tuned | 1000 | 96,519 (96,034 to 96,904) | 108% | - | 12,200 us (11,900 to 12,600) | 8 | 0 | 3 |
-| blood-http | 1000 | 96,285 (96,092 to 96,677) | 101% | - | 12,300 us (12,300 to 12,400) | 8 | 0 | 3 |
-| **exudate 0.2.0** | 1000 | 96,127 (95,689 to 96,482) | 157% | - | 12,900 us (12,900 to 13,300) | 8 | 0 | 3 |
-| bun | 1000 | 91,026 (88,638 to 92,340) | 191% | - | 13,100 us (12,900 to 14,000) | 40 | 0 | 3 |
-| ntex | 1000 | 90,130 (89,895 to 90,361) | 118% | - | 12,800 us (12,400 to 13,100) | 43 | 0 | 3 |
-| actix | 1000 | 80,105 (79,584 to 80,759) | 139% | - | 14,400 us (14,300 to 14,400) | 53 | 0 | 3 |
-| axum | 1000 | 78,870 (77,199 to 79,341) | 191% | - | 14,800 us (14,700 to 15,300) | 33 | 0 | 3 |
-| hono-bun | 1000 | 74,286 (72,272 to 76,020) | 194% | - | 16,700 us (16,100 to 17,800) | 49 | 0 | 3 |
-| fiber | 1000 | 59,139 (58,876 to 60,578) | 97% | - | 22,300 us (22,200 to 23,200) | 31 | 0 | 3 |
-| go-stdlib | 1000 | 48,355 (48,062 to 49,786) | 203% | - | 43,000 us (41,600 to 44,100) | 52 | 0 | 3 |
-| gin | 1000 | 48,049 (47,927 to 48,746) | 203% | - | 44,200 us (43,800 to 45,400) | 55 | 0 | 3 |
-| fastify | 1000 | 44,173 (44,080 to 45,311) | 203% | - | 26,300 us (25,400 to 26,800) | 228 | 0 | 3 |
-| express | 1000 | 21,702 (20,776 to 21,819) | 201% | - | 82,000 us (77,700 to 83,400) | 334 | 0 | 3 |
-| fastapi | 1000 | 6,728 (6,647 to 6,798) | 197% | - | 558,300 us (275,200 to 638,600) | 385 | 0 | 3 |
-| exudate 0.1.1 | 1000 | 190 (187 to 195) | 1% | - | 5,000,000 us (3,020,000 to 5,000,000) | 2 | 0 | 3 |
+| viltrum | 1000 | 98,676 (98,652 to 98,779) | 166% | - | 11,300 us (11,100 to 11,400) | 8 | 0 | 3 |
+| valk | 1000 | 97,854 (97,836 to 97,909) | 112% | - | 11,100 us (10,900 to 11,400) | 14 | 0 | 3 |
+| necronomicon | 1000 | 97,810 (97,805 to 97,911) | 111% | - | 11,200 us (11,100 to 11,300) | 9 | 0 | 3 |
+| blood | 1000 | 97,409 (97,335 to 97,417) | 107% | - | 11,100 us (11,100 to 11,200) | 5 | 0 | 3 |
+| blood-http-tuned | 1000 | 97,108 (96,985 to 97,161) | 99% | - | 11,900 us (11,800 to 12,000) | 8 | 0 | 3 |
+| **exudate 0.3.0** | 1000 | 96,992 (96,803 to 97,076) | 143% | - | 11,900 us (11,800 to 12,000) | 9 | 0 | 3 |
+| blood-http | 1000 | 96,945 (96,872 to 96,990) | 97% | - | 11,600 us (11,600 to 12,000) | 8 | 0 | 3 |
+| exudate 0.2.0 | 1000 | 96,793 (96,425 to 97,071) | 141% | - | 12,200 us (11,600 to 13,000) | 9 | 0 | 3 |
+| bun | 1000 | 93,328 (92,878 to 93,551) | 186% | - | 12,600 us (12,000 to 12,700) | 40 | 0 | 3 |
+| ntex | 1000 | 90,483 (90,454 to 90,577) | 82% | - | 12,300 us (12,100 to 12,300) | 42 | 0 | 3 |
+| actix | 1000 | 81,083 (81,051 to 81,090) | 115% | - | 14,000 us (13,900 to 14,200) | 53 | 0 | 3 |
+| axum | 1000 | 80,547 (80,223 to 80,636) | 172% | - | 14,000 us (14,000 to 14,200) | 36 | 0 | 3 |
+| hono-bun | 1000 | 80,449 (78,297 to 80,582) | 192% | - | 15,200 us (14,900 to 16,000) | 49 | 0 | 3 |
+| fiber | 1000 | 63,855 (63,137 to 63,891) | 85% | - | 20,000 us (19,900 to 20,600) | 31 | 0 | 3 |
+| go-stdlib | 1000 | 55,691 (55,428 to 56,048) | 203% | - | 37,000 us (36,800 to 37,200) | 52 | 0 | 3 |
+| gin | 1000 | 54,617 (54,437 to 55,487) | 202% | - | 38,300 us (37,600 to 39,100) | 55 | 0 | 3 |
+| fastify | 1000 | 48,451 (47,271 to 48,813) | 203% | - | 24,800 us (23,700 to 28,400) | 230 | 0 | 3 |
+| express | 1000 | 23,425 (23,278 to 24,291) | 202% | - | 75,300 us (74,600 to 81,200) | 339 | 0 | 3 |
+| fastapi | 1000 | 7,024 (6,985 to 7,025) | 197% | - | 390,400 us (226,100 to 397,000) | 385 | 0 | 3 |
 
-**latency-10k**, AMD EPYC 7763 64-Core Processor, server on threads 0,1, load on 2,3
-
-| Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| blood | 32 | 312 (312 to 312) | 1% | 30.0 (27.1 to 31.2) | 150 us (123 to 168) | 2 | 0 | 3 |
-| necronomicon | 32 | 312 (312 to 312) | 1% | 31.1 (29.2 to 31.7) | 147 us (140 to 162) | 5 | 0 | 3 |
-| blood-http | 32 | 312 (312 to 312) | 1% | 31.2 (27.6 to 32.3) | 159 us (129 to 174) | 4 | 0 | 3 |
-| blood-http-tuned | 32 | 312 (312 to 312) | 1% | 32.9 (26.8 to 34.4) | 168 us (119 to 205) | 4 | 0 | 3 |
-| viltrum | 32 | 312 (312 to 312) | 1% | 35.7 (33.5 to 41.0) | 169 us (153 to 249) | 4 | 0 | 3 |
-| valk | 32 | 312 (312 to 312) | 1% | 37.2 (34.9 to 38.9) | 150 us (140 to 179) | 8 | 0 | 3 |
-| **exudate 0.2.0** | 32 | 312 (312 to 312) | 1% | 37.7 (36.6 to 41.8) | 146 us (136 to 172) | 3 | 0 | 3 |
-| ntex | 32 | 312 (312 to 312) | 1% | 38.6 (37.3 to 42.9) | 149 us (136 to 172) | 18 | 0 | 3 |
-| actix | 32 | 312 (312 to 312) | 1% | 41.4 (39.3 to 45.0) | 158 us (136 to 176) | 16 | 0 | 3 |
-| axum | 32 | 312 (312 to 312) | 1% | 46.7 (44.1 to 46.8) | 167 us (154 to 185) | 3 | 0 | 3 |
-| exudate 0.1.1 | 32 | 312 (312 to 312) | 2% | 48.2 (46.0 to 49.0) | 179 us (159 to 181) | 2 | 0 | 3 |
-| bun | 32 | 312 (312 to 312) | 2% | 57.6 (52.6 to 57.8) | 191 us (163 to 242) | 10 | 0 | 3 |
-| hono-bun | 32 | 312 (312 to 312) | 2% | 68.7 (62.4 to 97.6) | 198 us (154 to 299) | 17 | 0 | 3 |
-| fiber | 32 | 312 (312 to 312) | 2% | 81.7 (79.8 to 85.1) | 168 us (152 to 198) | 8 | 0 | 3 |
-| fastify | 32 | 312 (312 to 312) | 4% | 119.7 (117.4 to 129.3) | 206 us (190 to 283) | 107 | 0 | 3 |
-| gin | 32 | 312 (312 to 312) | 4% | 134.6 (133.1 to 140.3) | 187 us (181 to 221) | 9 | 0 | 3 |
-| go-stdlib | 32 | 312 (312 to 312) | 4% | 136.8 (134.2 to 142.4) | 182 us (181 to 222) | 8 | 0 | 3 |
-| express | 32 | 312 (312 to 312) | 6% | 197.9 (183.3 to 201.3) | 383 us (292 to 498) | 130 | 0 | 3 |
-| fastapi | 32 | 312 (312 to 312) | 9% | 290.3 (273.5 to 295.6) | 529 us (435 to 677) | 357 | 0 | 3 |
-
-**latency-1m**, AMD EPYC 7763 64-Core Processor, server on threads 0,1, load on 2,3
+**latency-10k**, AMD EPYC 9V74 80-Core Processor, server on threads 0,1, load on 2,3
 
 | Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| blood | 32 | 31,247 (31,247 to 31,247) | 51% | 15.0 (14.7 to 16.8) | 116 us (106 to 130) | 2 | 0 | 3 |
-| blood-http-tuned | 32 | 31,247 (31,247 to 31,247) | 50% | 14.8 (14.7 to 16.1) | 208 us (175 to 211) | 4 | 0 | 3 |
-| necronomicon | 32 | 31,247 (31,247 to 31,248) | 55% | 16.3 (15.7 to 17.0) | 128 us (126 to 130) | 5 | 0 | 3 |
-| blood-http | 32 | 31,247 (31,247 to 31,247) | 55% | 16.1 (15.8 to 16.5) | 197 us (194 to 217) | 4 | 0 | 3 |
-| valk | 32 | 31,247 (31,247 to 31,248) | 67% | 19.3 (18.3 to 20.3) | 143 us (131 to 148) | 7 | 0 | 3 |
-| **exudate 0.2.0** | 32 | 31,247 (31,247 to 31,248) | 75% | 21.6 (20.7 to 21.8) | 137 us (135 to 152) | 3 | 0 | 3 |
-| viltrum | 32 | 31,248 (31,247 to 31,248) | 66% | 19.3 (18.7 to 19.6) | 350 us (263 to 363) | 3 | 0 | 3 |
-| ntex | 32 | 31,247 (31,247 to 31,248) | 77% | 22.4 (21.5 to 22.7) | 189 us (172 to 922) | 18 | 0 | 3 |
-| actix | 32 | 31,247 (31,247 to 31,247) | 82% | 24.0 (23.8 to 24.5) | 198 us (169 to 562) | 18 | 0 | 3 |
-| exudate 0.1.1 | 32 | 31,247 (31,247 to 31,248) | 93% | 26.9 (25.8 to 28.1) | 172 us (164 to 172) | 2 | 0 | 3 |
-| axum | 32 | 31,247 (31,247 to 31,248) | 101% | 29.2 (28.9 to 30.0) | 225 us (192 to 520) | 2 | 0 | 3 |
-| bun | 32 | 31,248 (31,247 to 31,248) | 98% | 28.5 (27.4 to 28.7) | 314 us (291 to 678) | 20 | 0 | 3 |
-| fiber | 32 | 31,247 (31,246 to 31,248) | 131% | 36.6 (36.5 to 39.1) | 292 us (267 to 364) | 8 | 0 | 3 |
-| hono-bun | 32 | 31,248 (31,247 to 31,248) | 111% | 32.5 (30.5 to 33.7) | 532 us (529 to 1,004) | 30 | 0 | 3 |
-| go-stdlib | 32 | 31,247 (31,247 to 31,247) | 158% | 45.2 (44.7 to 46.1) | 1,137 us (1,001 to 5,662) | 8 | 0 | 3 |
-| gin | 32 | 31,247 (31,247 to 31,248) | 156% | 44.5 (43.6 to 46.7) | 1,333 us (1,294 to 2,017) | 9 | 0 | 3 |
-| fastify | 32 | 31,247 (31,247 to 31,247) | 190% | 56.3 (54.8 to 57.5) | 18,184 us (13,204 to 46,736) | 122 | 0 | 3 |
-| express | 32 | 19,687 (19,400 to 19,930) | 206% | 101.4 (100.2 to 102.8) | 8,103,936 us (8,067,072 to 8,173,568) | 265 | 0 | 3 |
-| fastapi | 32 | 8,520 (8,310 to 8,525) | 202% | 234.7 (234.5 to 240.7) | 15,757,312 us (15,577,088 to 15,806,464) | 357 | 0 | 3 |
+| necronomicon | 32 | 312 (312 to 312) | 1% | 20.0 (19.6 to 20.6) | 100 us (100 to 110) | 5 | 0 | 3 |
+| blood | 32 | 312 (312 to 312) | 1% | 20.2 (19.9 to 20.8) | 104 us (101 to 105) | 2 | 0 | 3 |
+| blood-http-tuned | 32 | 312 (312 to 312) | 1% | 20.3 (19.7 to 20.9) | 110 us (103 to 111) | 4 | 0 | 3 |
+| blood-http | 32 | 312 (312 to 312) | 1% | 20.4 (19.6 to 20.6) | 112 us (103 to 112) | 4 | 0 | 3 |
+| viltrum | 32 | 312 (312 to 312) | 1% | 23.4 (22.0 to 24.7) | 111 us (104 to 125) | 4 | 0 | 3 |
+| valk | 32 | 312 (312 to 312) | 1% | 26.0 (24.1 to 26.5) | 111 us (102 to 112) | 7 | 0 | 3 |
+| exudate 0.2.0 | 32 | 312 (312 to 312) | 1% | 26.1 (24.1 to 26.2) | 111 us (104 to 111) | 3 | 0 | 3 |
+| ntex | 32 | 312 (312 to 312) | 1% | 26.5 (25.7 to 27.6) | 112 us (111 to 127) | 18 | 0 | 3 |
+| **exudate 0.3.0** | 32 | 312 (312 to 312) | 1% | 26.5 (25.2 to 26.6) | 113 us (106 to 113) | 3 | 0 | 3 |
+| actix | 32 | 312 (312 to 312) | 1% | 28.7 (27.2 to 29.8) | 119 us (113 to 124) | 18 | 0 | 3 |
+| axum | 32 | 312 (312 to 312) | 1% | 30.4 (28.2 to 31.7) | 123 us (115 to 123) | 2 | 0 | 3 |
+| bun | 32 | 312 (312 to 312) | 1% | 40.0 (37.1 to 40.6) | 129 us (121 to 132) | 11 | 0 | 3 |
+| hono-bun | 32 | 312 (312 to 312) | 2% | 50.9 (47.9 to 52.1) | 146 us (137 to 153) | 18 | 0 | 3 |
+| fiber | 32 | 312 (312 to 312) | 2% | 60.2 (57.6 to 62.6) | 129 us (121 to 137) | 8 | 0 | 3 |
+| go-stdlib | 32 | 312 (312 to 312) | 3% | 100.2 (99.1 to 104.5) | 148 us (145 to 152) | 8 | 0 | 3 |
+| gin | 32 | 312 (312 to 312) | 3% | 101.7 (95.5 to 102.7) | 149 us (145 to 152) | 9 | 0 | 3 |
+| fastify | 32 | 312 (312 to 312) | 4% | 123.0 (109.0 to 124.4) | 199 us (181 to 264) | 108 | 0 | 3 |
+| express | 32 | 312 (312 to 312) | 6% | 188.0 (186.1 to 200.5) | 292 us (264 to 323) | 131 | 0 | 3 |
+| fastapi | 32 | 312 (312 to 312) | 8% | 255.7 (248.8 to 256.0) | 475 us (462 to 482) | 357 | 0 | 3 |
+
+**latency-1m**, Intel(R) Xeon(R) 6973P-C, server on threads 0,1, load on 2,3
+
+| Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| blood | 32 | 31,248 (31,248 to 31,248) | 34% | 10.6 (10.2 to 11.0) | 80 us (80 to 81) | 2 | 0 | 3 |
+| blood-http | 32 | 31,248 (31,248 to 31,248) | 34% | 10.6 (10.3 to 11.4) | 88 us (88 to 91) | 3 | 0 | 3 |
+| blood-http-tuned | 32 | 31,248 (31,248 to 31,248) | 34% | 10.6 (9.5 to 10.6) | 87 us (87 to 124) | 4 | 0 | 3 |
+| necronomicon | 32 | 31,248 (31,248 to 31,249) | 36% | 11.2 (10.5 to 11.7) | 88 us (86 to 88) | 5 | 0 | 3 |
+| valk | 32 | 31,248 (31,248 to 31,249) | 37% | 11.5 (11.1 to 11.7) | 86 us (86 to 91) | 7 | 0 | 3 |
+| viltrum | 32 | 31,248 (31,248 to 31,248) | 36% | 11.4 (11.0 to 12.0) | 91 us (88 to 101) | 3 | 0 | 3 |
+| exudate 0.2.0 | 32 | 31,248 (31,248 to 31,248) | 40% | 12.5 (12.1 to 12.9) | 84 us (81 to 84) | 3 | 0 | 3 |
+| **exudate 0.3.0** | 32 | 31,248 (31,248 to 31,248) | 40% | 12.5 (12.4 to 13.7) | 84 us (81 to 85) | 3 | 0 | 3 |
+| ntex | 32 | 31,248 (31,248 to 31,248) | 44% | 13.5 (12.9 to 13.5) | 86 us (83 to 88) | 18 | 0 | 3 |
+| actix | 32 | 31,248 (31,248 to 31,249) | 45% | 14.3 (14.0 to 14.6) | 88 us (87 to 89) | 16 | 0 | 3 |
+| bun | 32 | 31,248 (31,247 to 31,249) | 51% | 15.8 (14.8 to 15.8) | 99 us (97 to 101) | 18 | 0 | 3 |
+| axum | 32 | 31,248 (31,248 to 31,249) | 53% | 16.5 (16.3 to 17.0) | 91 us (90 to 93) | 2 | 0 | 3 |
+| fiber | 32 | 31,248 (31,248 to 31,248) | 68% | 19.9 (19.4 to 20.3) | 89 us (87 to 91) | 8 | 0 | 3 |
+| hono-bun | 32 | 31,249 (31,248 to 31,249) | 58% | 18.0 (17.5 to 18.1) | 147 us (128 to 155) | 34 | 0 | 3 |
+| fastify | 32 | 31,248 (31,248 to 31,248) | 85% | 25.4 (24.3 to 25.4) | 215 us (194 to 217) | 120 | 0 | 3 |
+| go-stdlib | 32 | 31,248 (31,248 to 31,249) | 103% | 29.7 (29.0 to 30.3) | 286 us (222 to 290) | 8 | 0 | 3 |
+| gin | 32 | 31,248 (31,248 to 31,248) | 103% | 30.1 (29.8 to 30.5) | 255 us (243 to 349) | 8 | 0 | 3 |
+| express | 32 | 31,245 (31,230 to 31,248) | 149% | 45.8 (45.5 to 46.4) | 30,136 us (23,864 to 36,752) | 286 | 0 | 3 |
+| fastapi | 32 | 14,065 (14,015 to 14,382) | 198% | 142.2 (139.0 to 142.7) | 13,455,360 us (12,996,608 to 13,938,688) | 357 | 0 | 3 |
 
 **connections-1m**, AMD EPYC 9V74 80-Core Processor, server on threads 0,1, load on 2,3
 
 | Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| blood-http-tuned | 31250 of 31250 | 7,812 (7,812 to 7,812) | 9% | 16.1 (16.1 to 16.1) | 59 us (58 to 60) | 122 | 0 | 3 |
-| blood-http | 31250 of 31250 | 7,812 (7,812 to 7,812) | 9% | 16.1 (15.4 to 16.2) | 59 us (59 to 59) | 122 | 0 | 3 |
-| blood | 31250 of 31250 | 7,812 (7,812 to 7,812) | 9% | 16.5 (16.4 to 16.5) | 57 us (57 to 58) | 121 | 0 | 3 |
-| necronomicon | 31250 of 31250 | 7,812 (7,812 to 7,812) | 9% | 16.5 (15.6 to 16.6) | 59 us (58 to 60) | 124 | 0 | 3 |
-| viltrum | 31250 of 31250 | 7,812 (7,812 to 7,812) | 11% | 18.7 (18.5 to 18.8) | 63 us (63 to 65) | 135 | 0 | 3 |
-| **exudate 0.2.0** | 31250 of 31250 | 7,812 (7,812 to 7,812) | 12% | 20.1 (19.7 to 20.4) | 62 us (61 to 64) | 137 | 0 | 3 |
-| valk | 31250 of 31250 | 7,812 (7,812 to 7,812) | 11% | 18.9 (18.3 to 18.9) | 60 us (60 to 61) | 151 | 0 | 3 |
-| bun | 31250 of 31250 | 7,812 (7,812 to 7,812) | 14% | 24.5 (24.3 to 24.6) | 71 us (70 to 75) | 141 | 0 | 3 |
-| ntex | 31250 of 31250 | 7,812 (7,812 to 7,812) | 12% | 20.8 (20.7 to 21.0) | 65 us (65 to 65) | 300 | 0 | 3 |
-| actix | 31250 of 31250 | 7,812 (7,812 to 7,812) | 12% | 21.1 (20.6 to 21.1) | 65 us (65 to 66) | 730 | 0 | 3 |
-| exudate 0.1.1 | 31250 of 31250 | 7,812 (7,812 to 7,812) | 20% | 37.7 (36.1 to 38.3) | 65 us (64 to 66) | 260 | 0 | 3 |
-| fiber | 31250 of 31250 | 7,812 (7,812 to 7,812) | 27% | 44.0 (43.7 to 44.2) | 75 us (74 to 76) | 646 | 0 | 3 |
+| blood-http-tuned | 31250 of 31250 | 7,812 (7,812 to 7,812) | 9% | 16.4 (16.4 to 16.4) | 64 us (63 to 64) | 123 | 0 | 3 |
+| blood | 31250 of 31250 | 7,812 (7,812 to 7,812) | 10% | 16.8 (16.2 to 17.0) | 63 us (63 to 64) | 121 | 0 | 3 |
+| blood-http | 31250 of 31250 | 7,812 (7,812 to 7,812) | 10% | 16.7 (16.6 to 16.7) | 63 us (62 to 64) | 123 | 0 | 3 |
+| necronomicon | 31250 of 31250 | 7,812 (7,812 to 7,812) | 10% | 17.0 (16.9 to 17.2) | 63 us (62 to 64) | 124 | 0 | 3 |
+| viltrum | 31250 of 31250 | 7,812 (7,812 to 7,812) | 11% | 19.7 (19.0 to 19.7) | 68 us (67 to 78) | 135 | 0 | 3 |
+| exudate 0.2.0 | 31250 of 31250 | 7,812 (7,812 to 7,812) | 12% | 20.3 (19.6 to 20.6) | 66 us (65 to 66) | 138 | 0 | 3 |
+| **exudate 0.3.0** | 31250 of 31250 | 7,812 (7,812 to 7,812) | 12% | 20.3 (20.0 to 20.9) | 68 us (64 to 74) | 138 | 0 | 3 |
+| valk | 31250 of 31250 | 7,812 (7,812 to 7,812) | 11% | 19.4 (18.5 to 20.5) | 69 us (66 to 70) | 151 | 0 | 3 |
+| bun | 31250 of 31250 | 7,812 (7,812 to 7,812) | 14% | 25.2 (24.9 to 25.4) | 81 us (77 to 83) | 141 | 0 | 3 |
+| ntex | 31250 of 31250 | 7,812 (7,812 to 7,812) | 12% | 21.0 (20.6 to 21.4) | 69 us (68 to 69) | 300 | 0 | 3 |
+| actix | 31250 of 31250 | 7,812 (7,812 to 7,812) | 13% | 21.6 (21.5 to 22.2) | 69 us (68 to 76) | 730 | 0 | 3 |
+| fiber | 31250 of 31250 | 7,812 (7,812 to 7,812) | 28% | 45.6 (45.0 to 46.4) | 80 us (79 to 91) | 646 | 0 | 3 |
 
-**json**, AMD EPYC 9V74 80-Core Processor, server on threads 0,1, load on 2,3
-
-| Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| blood-http | 128 | 30,530 (30,499 to 30,723) | 193% | - | 10,000 us (9,570 to 10,500) | 12 | 0 | 3 |
-| blood-http-tuned | 128 | 30,086 (30,083 to 30,164) | 189% | - | 11,200 us (10,500 to 11,400) | 12 | 0 | 3 |
-| blood | 128 | 29,289 (29,276 to 29,347) | 198% | - | 8,730 us (8,710 to 9,120) | 5 | 0 | 3 |
-| valk | 128 | 25,248 (25,103 to 25,259) | 189% | - | 20,900 us (19,400 to 21,500) | 40 | 0 | 3 |
-| necronomicon | 128 | 19,264 (19,258 to 19,285) | 191% | - | 143,200 us (139,800 to 178,600) | 8 | 0 | 3 |
-| viltrum | 128 | 16,676 (16,658 to 16,694) | 197% | - | 25,300 us (24,200 to 25,800) | 16 | 0 | 3 |
-| ntex | 128 | 12,741 (12,663 to 12,760) | 188% | - | 28,200 us (27,600 to 28,500) | 42 | 0 | 3 |
-| **exudate 0.2.0** | 128 | 11,051 (11,050 to 11,141) | 194% | - | 23,200 us (22,900 to 25,200) | 11 | 0 | 3 |
-| exudate 0.1.1 | 128 | 10,395 (10,336 to 10,442) | 189% | - | 255,800 us (253,900 to 290,200) | 5 | 0 | 3 |
-| express | 128 | 3,213 (3,192 to 3,232) | 193% | - | 653,000 us (651,100 to 662,100) | 351 | 0 | 3 |
-| gin | 128 | 2,436 (2,431 to 2,445) | 188% | - | 233,300 us (231,700 to 243,100) | 21 | 0 | 3 |
-
-**json-comp**, INTEL(R) XEON(R) PLATINUM 8573C, server on threads 0,1, load on 2,3
+**json**, AMD EPYC 7763 64-Core Processor, server on threads 0,1, load on 2,3
 
 | Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| valk | 128 | 63,316 (63,295 to 63,461) | 191% | - | 6,620 us (6,420 to 6,730) | 14 | 0 | 3 |
-| valk | 512 | 60,125 (60,101 to 60,343) | 191% | - | 32,600 us (32,200 to 34,500) | 21 | 0 | 3 |
-| necronomicon | 128 | 62,848 (62,730 to 63,092) | 194% | - | 43,600 us (42,000 to 50,000) | 6 | 0 | 3 |
-| necronomicon | 512 | 62,957 (62,898 to 62,978) | 194% | - | 219,600 us (197,200 to 220,500) | 6 | 0 | 3 |
-| blood | 128 | 55,221 (54,973 to 55,267) | 194% | - | 4,600 us (4,530 to 4,620) | 3 | 0 | 3 |
-| blood | 512 | 54,927 (54,764 to 55,103) | 193% | - | 17,800 us (16,300 to 17,900) | 6 | 0 | 3 |
-| viltrum | 128 | 51,175 (51,012 to 51,280) | 191% | - | 6,870 us (6,370 to 7,270) | 5 | 0 | 3 |
-| viltrum | 512 | 51,215 (50,997 to 51,471) | 184% | - | 26,400 us (25,300 to 26,500) | 8 | 0 | 3 |
-| bun | 128 | 39,404 (38,871 to 39,557) | 193% | - | 6,810 us (6,410 to 7,120) | 35 | 0 | 3 |
-| bun | 512 | 39,043 (38,968 to 40,154) | 186% | - | 23,400 us (22,400 to 24,200) | 36 | 0 | 3 |
-| ntex | 128 | 47,737 (47,520 to 47,856) | 191% | - | 5,210 us (5,170 to 5,860) | 23 | 0 | 3 |
-| ntex | 512 | 47,316 (47,308 to 47,582) | 186% | - | 16,000 us (15,800 to 18,300) | 38 | 0 | 3 |
-| hono-bun | 128 | 25,242 (24,985 to 25,720) | 191% | - | 11,000 us (10,800 to 11,500) | 39 | 0 | 3 |
-| hono-bun | 512 | 25,691 (25,406 to 26,292) | 188% | - | 37,500 us (35,400 to 38,600) | 41 | 0 | 3 |
-| **exudate 0.2.0** | 128 | 22,264 (22,263 to 22,352) | 187% | - | 10,900 us (10,900 to 12,300) | 5 | 0 | 3 |
-| **exudate 0.2.0** | 512 | 22,127 (22,006 to 22,293) | 184% | - | 33,800 us (29,600 to 39,000) | 8 | 0 | 3 |
-| exudate 0.1.1 | 128 | 20,680 (20,629 to 20,751) | 188% | - | 122,000 us (111,500 to 175,600) | 3 | 0 | 3 |
-| exudate 0.1.1 | 512 | 20,741 (20,715 to 20,774) | 186% | - | 579,700 us (571,800 to 592,100) | 5 | 0 | 3 |
-| actix | 128 | 26,336 (26,282 to 26,807) | 193% | - | 8,660 us (6,810 to 9,930) | 29 | 0 | 3 |
-| actix | 512 | 26,277 (26,016 to 26,470) | 187% | - | 27,700 us (27,300 to 28,000) | 57 | 0 | 3 |
-| fiber | 128 | 12,558 (12,500 to 12,698) | 187% | - | 28,600 us (27,100 to 32,800) | 22 | 0 | 3 |
-| fiber | 512 | 12,526 (12,518 to 12,750) | 188% | - | 67,500 us (65,500 to 72,100) | 47 | 0 | 3 |
-| go-stdlib | 128 | 12,439 (12,429 to 12,625) | 188% | - | 28,700 us (28,300 to 28,900) | 16 | 0 | 3 |
-| go-stdlib | 512 | 12,368 (12,347 to 12,488) | 187% | - | 68,000 us (67,100 to 68,600) | 32 | 0 | 3 |
-| axum | 128 | 11,086 (9,964 to 11,208) | 187% | - | 22,100 us (21,800 to 22,600) | 8 | 0 | 3 |
-| axum | 512 | 10,405 (9,849 to 10,655) | 187% | - | 100,200 us (98,900 to 104,100) | 22 | 0 | 3 |
-| gin | 128 | 8,898 (8,850 to 8,984) | 187% | - | 31,100 us (30,400 to 32,200) | 17 | 0 | 3 |
-| gin | 512 | 8,850 (8,825 to 8,923) | 186% | - | 89,600 us (87,900 to 101,300) | 34 | 0 | 3 |
-| express | 128 | 3,409 (3,401 to 3,424) | 187% | - | 88,500 us (88,000 to 95,400) | 294 | 0 | 3 |
-| express | 512 | 3,520 (3,511 to 3,565) | 185% | - | 2,480,000 us (2,390,000 to 2,480,000) | 278 | 0 | 3 |
-| fastapi | 128 | 3,137 (3,119 to 3,171) | 188% | - | 216,600 us (214,800 to 238,000) | 364 | 0 | 3 |
-| fastapi | 512 | 3,160 (3,118 to 3,167) | 186% | - | 2,860,000 us (2,210,000 to 2,870,000) | 364 | 0 | 3 |
-| fastify | 128 | 3,065 (3,034 to 3,128) | 188% | - | 107,700 us (96,600 to 108,400) | 388 | 0 | 3 |
-| fastify | 512 | 3,147 (3,134 to 3,212) | 187% | - | 2,680,000 us (2,550,000 to 2,840,000) | 411 | 0 | 3 |
+| blood-http | 128 | 23,640 (22,164 to 23,666) | 188% | - | 13,700 us (13,300 to 17,100) | 12 | 0 | 3 |
+| blood-http-tuned | 128 | 23,301 (23,157 to 23,397) | 191% | - | 13,500 us (13,300 to 13,800) | 12 | 0 | 3 |
+| blood | 128 | 22,098 (21,948 to 22,155) | 195% | - | 11,600 us (10,700 to 11,900) | 5 | 0 | 3 |
+| **exudate 0.3.0** | 128 | 21,790 (21,598 to 21,848) | 187% | - | 13,100 us (12,800 to 13,500) | 11 | 0 | 3 |
+| valk | 128 | 19,644 (19,539 to 19,747) | 191% | - | 29,200 us (28,000 to 29,400) | 40 | 0 | 3 |
+| necronomicon | 128 | 14,997 (14,968 to 15,007) | 190% | - | 199,500 us (162,500 to 231,500) | 7 | 0 | 3 |
+| viltrum | 128 | 12,713 (12,663 to 12,729) | 192% | - | 34,800 us (34,100 to 36,100) | 15 | 0 | 3 |
+| ntex | 128 | 9,629 (9,579 to 9,699) | 188% | - | 35,200 us (33,900 to 36,100) | 41 | 0 | 3 |
+| exudate 0.2.0 | 128 | 8,170 (8,163 to 8,238) | 187% | - | 33,500 us (30,500 to 35,000) | 12 | 0 | 3 |
+| express | 128 | 2,439 (2,379 to 2,463) | 192% | - | 857,900 us (849,300 to 888,300) | 358 | 0 | 3 |
+| gin | 128 | 1,806 (1,795 to 1,807) | 187% | - | 306,100 us (300,400 to 313,400) | 20 | 0 | 3 |
+
+**json-comp**, AMD EPYC 9V74 80-Core Processor, server on threads 0,1, load on 2,3
+
+| Entry | Connections | Requests/s | CPU | us CPU/request | p99 | Memory MiB | Not 2xx | Rounds |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| valk | 128 | 67,417 (66,738 to 67,628) | 193% | - | 6,160 us (6,040 to 6,960) | 15 | 0 | 3 |
+| valk | 512 | 62,936 (62,908 to 63,641) | 191% | - | 31,200 us (23,400 to 31,400) | 23 | 0 | 3 |
+| necronomicon | 128 | 68,668 (68,099 to 68,771) | 199% | - | 62,700 us (50,500 to 66,600) | 6 | 0 | 3 |
+| necronomicon | 512 | 69,409 (69,275 to 70,435) | 197% | - | 209,000 us (176,700 to 220,000) | 6 | 0 | 3 |
+| viltrum | 128 | 54,830 (54,312 to 54,977) | 191% | - | 6,380 us (6,360 to 7,620) | 4 | 0 | 3 |
+| viltrum | 512 | 55,148 (55,028 to 55,236) | 187% | - | 22,900 us (22,700 to 23,700) | 8 | 0 | 3 |
+| blood | 128 | 57,801 (57,474 to 57,807) | 196% | - | 4,460 us (4,320 to 4,470) | 3 | 0 | 3 |
+| blood | 512 | 57,320 (57,124 to 57,581) | 195% | - | 20,100 us (18,900 to 23,100) | 6 | 0 | 3 |
+| **exudate 0.3.0** | 128 | 48,717 (48,473 to 49,304) | 193% | - | 5,960 us (5,000 to 6,000) | 4 | 0 | 3 |
+| **exudate 0.3.0** | 512 | 49,130 (48,846 to 49,148) | 190% | - | 16,000 us (15,900 to 18,100) | 8 | 0 | 3 |
+| bun | 128 | 40,528 (39,919 to 40,816) | 194% | - | 6,820 us (6,790 to 7,250) | 35 | 0 | 3 |
+| bun | 512 | 40,202 (39,035 to 40,463) | 189% | - | 26,300 us (23,900 to 26,400) | 37 | 0 | 3 |
+| ntex | 128 | 51,568 (50,837 to 51,858) | 193% | - | 4,930 us (4,720 to 5,680) | 23 | 0 | 3 |
+| ntex | 512 | 51,837 (50,911 to 52,339) | 190% | - | 18,200 us (17,500 to 18,900) | 39 | 0 | 3 |
+| exudate 0.2.0 | 128 | 25,294 (25,195 to 25,533) | 192% | - | 11,700 us (9,440 to 11,700) | 5 | 0 | 3 |
+| exudate 0.2.0 | 512 | 25,380 (25,271 to 25,431) | 190% | - | 30,000 us (27,200 to 30,500) | 9 | 0 | 3 |
+| hono-bun | 128 | 22,921 (22,485 to 22,988) | 194% | - | 12,000 us (10,500 to 12,300) | 38 | 0 | 3 |
+| hono-bun | 512 | 22,840 (22,597 to 22,925) | 190% | - | 41,400 us (38,400 to 41,700) | 41 | 0 | 3 |
+| actix | 128 | 26,276 (26,196 to 26,360) | 194% | - | 6,680 us (6,130 to 9,110) | 29 | 0 | 3 |
+| actix | 512 | 26,020 (25,898 to 26,194) | 193% | - | 27,800 us (27,000 to 28,600) | 56 | 0 | 3 |
+| fiber | 128 | 14,620 (14,493 to 14,669) | 194% | - | 26,100 us (25,300 to 28,800) | 22 | 0 | 3 |
+| fiber | 512 | 14,507 (14,391 to 14,539) | 192% | - | 65,400 us (62,100 to 71,900) | 47 | 0 | 3 |
+| go-stdlib | 128 | 14,402 (14,273 to 14,434) | 191% | - | 25,500 us (25,500 to 25,900) | 15 | 0 | 3 |
+| go-stdlib | 512 | 14,116 (13,806 to 14,273) | 192% | - | 64,900 us (64,800 to 69,700) | 32 | 0 | 3 |
+| axum | 128 | 11,105 (10,637 to 11,803) | 191% | - | 22,200 us (20,100 to 22,800) | 8 | 0 | 3 |
+| axum | 512 | 10,849 (10,112 to 12,840) | 190% | - | 108,100 us (95,500 to 109,400) | 22 | 0 | 3 |
+| gin | 128 | 10,932 (10,912 to 10,998) | 190% | - | 27,800 us (27,400 to 27,900) | 18 | 0 | 3 |
+| gin | 512 | 10,836 (10,759 to 10,949) | 193% | - | 80,600 us (76,300 to 86,400) | 36 | 0 | 3 |
+| fastapi | 128 | 4,159 (4,112 to 4,204) | 192% | - | 181,400 us (178,000 to 186,500) | 365 | 0 | 3 |
+| fastapi | 512 | 4,160 (4,118 to 4,179) | 189% | - | 2,440,000 us (1,970,000 to 2,500,000) | 365 | 0 | 3 |
+| express | 128 | 3,538 (3,405 to 3,585) | 193% | - | 84,800 us (81,500 to 93,400) | 258 | 0 | 3 |
+| express | 512 | 3,806 (3,732 to 3,848) | 189% | - | 2,300,000 us (2,180,000 to 2,360,000) | 321 | 0 | 3 |
+| fastify | 128 | 3,300 (3,230 to 3,313) | 190% | - | 90,400 us (87,100 to 93,700) | 390 | 0 | 3 |
+| fastify | 512 | 3,356 (3,328 to 3,389) | 190% | - | 2,520,000 us (2,460,000 to 2,640,000) | 407 | 0 | 3 |
 
 **json-tls**, AMD EPYC 9V45 96-Core Processor, server on threads 0,1, load on 2,3
 
@@ -377,51 +377,51 @@ Rank correlation (Spearman) over 14 published entries: 0.98
 
 | Left out | Predicted score | Predicted place | Published score | Published place |
 | --- | --- | --- | --- | --- |
-| valk | 6650 | 4 | 6713 | 2 |
-| necronomicon | 6588 | 6 | 6759 | 1 |
-| viltrum | 6140 | 10 | 6665 | 3 |
-| ntex | 5751 | 14 | 5914 | 12 |
-| actix | 4811 | 26 | 4709 | 28 |
-| bun | 4571 | 32 | 4782 | 26 |
+| valk | 6611 | 6 | 6713 | 2 |
+| necronomicon | 6514 | 8 | 6759 | 1 |
+| viltrum | 6134 | 10 | 6665 | 3 |
+| ntex | 5692 | 14 | 5914 | 12 |
+| actix | 4750 | 27 | 4709 | 28 |
+| bun | 4626 | 29 | 4782 | 26 |
 | fiber | 3569 | 51 | 4373 | 37 |
-| axum | 3581 | 51 | 2431 | 84 |
-| hono-bun | 3115 | 58 | 2069 | 94 |
-| gin | 1820 | 103 | 1211 | 118 |
-| go-stdlib | 1768 | 104 | 1144 | 124 |
-| fastify | 1145 | 123 | 1441 | 111 |
-| express | 437 | 151 | 1132 | 126 |
-| fastapi | -186 | 167 | 767 | 143 |
+| axum | 3606 | 51 | 2431 | 84 |
+| hono-bun | 3178 | 57 | 2069 | 94 |
+| gin | 1889 | 101 | 1211 | 118 |
+| go-stdlib | 1838 | 103 | 1144 | 124 |
+| fastify | 1344 | 112 | 1441 | 111 |
+| express | 326 | 153 | 1132 | 126 |
+| fastapi | -404 | 167 | 767 | 143 |
 
-Error when left out: score median 566, largest 1151; places median 13, largest 36
+Error when left out: score median 604, largest 1175; places median 10, largest 37
 
-- blood: 6459, place 8 of 167; median error 1 to 14, largest 1 to 19
-- blood-http: 6074, place 11 of 167; median error 4 to 15, largest 1 to 25
-- exudate: 4608, place 29 of 167; median error 21 to 43, largest 14 to 51
+- blood: 6345, place 9 of 167; median error 1 to 14, largest 1 to 21
+- blood-http: 6036, place 12 of 167; median error 4 to 17, largest 1 to 25
+- exudate: 4723, place 28 of 167; median error 19 to 41, largest 14 to 51
 
 #### Estimate, one line per profile
 
 | Left out | Predicted score | Predicted place | Published score | Published place |
 | --- | --- | --- | --- | --- |
-| valk | 6352 | 9 | 6713 | 2 |
-| necronomicon | 6337 | 9 | 6759 | 1 |
-| viltrum | 5942 | 12 | 6665 | 3 |
-| ntex | 5642 | 15 | 5914 | 12 |
-| actix | 4761 | 27 | 4709 | 28 |
-| bun | 4462 | 35 | 4782 | 26 |
-| fiber | 3618 | 51 | 4373 | 37 |
-| axum | 3621 | 51 | 2431 | 84 |
-| hono-bun | 3146 | 58 | 2069 | 94 |
-| gin | 1928 | 100 | 1211 | 118 |
-| go-stdlib | 1905 | 100 | 1144 | 124 |
-| fastify | 1261 | 116 | 1441 | 111 |
-| express | 735 | 144 | 1132 | 126 |
-| fastapi | 504 | 151 | 767 | 143 |
+| valk | 6283 | 9 | 6713 | 2 |
+| necronomicon | 6231 | 10 | 6759 | 1 |
+| viltrum | 5910 | 14 | 6665 | 3 |
+| ntex | 5555 | 15 | 5914 | 12 |
+| actix | 4678 | 29 | 4709 | 28 |
+| bun | 4502 | 33 | 4782 | 26 |
+| fiber | 3610 | 51 | 4373 | 37 |
+| axum | 3634 | 50 | 2431 | 84 |
+| hono-bun | 3214 | 57 | 2069 | 94 |
+| gin | 2010 | 97 | 1211 | 118 |
+| go-stdlib | 1993 | 97 | 1144 | 124 |
+| fastify | 1475 | 111 | 1441 | 111 |
+| express | 693 | 145 | 1132 | 126 |
+| fastapi | 519 | 151 | 767 | 143 |
 
-Error when left out: score median 409, largest 1191; places median 9, largest 36
+Error when left out: score median 483, largest 1203; places median 10, largest 37
 
-- blood: 6242, place 10 of 167; median error 4 to 14, largest 1 to 22
-- blood-http: 5835, place 14 of 167; median error 10 to 17, largest 1 to 29
-- exudate: 4605, place 29 of 167; median error 23 to 41, largest 14 to 52
+- blood: 6106, place 11 of 167; median error 6 to 15, largest 1 to 25
+- blood-http: 5772, place 14 of 167; median error 9 to 20, largest 1 to 32
+- exudate: 4696, place 29 of 167; median error 21 to 40, largest 14 to 51
 
 ### Not measured
 

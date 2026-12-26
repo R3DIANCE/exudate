@@ -2,7 +2,7 @@
 
 A web framework for [Blood](https://github.com/anomalyco/blood), made of parts you stack. Blood's own `http` package turns a service into routes, a typed client and a contract. exudate adds what surrounds them: sign-in, sessions, input checks, limits, caching, compression, API docs, WebSockets, jobs, logs and metrics.
 
-You pay only for the parts you name. The program below is 855 KB, 126 KB more than the same on Blood's `http` alone, and the server runs in 7 MB of memory.
+You pay only for the parts you name. The program below is 855 KB, 125 KB more than the same on Blood's `http` alone, and the server runs in 7 MB of memory.
 
 > [!WARNING]
 > This is a first version for an early language. Sign-in, sessions and tokens rest on Blood's `std.crypto` and `tls`, which are pre-alpha and **have not been audited**. Do not protect anything valuable with it yet.
@@ -32,7 +32,7 @@ Package {
     toolchain: "0.0.23"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.3.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "exudate", source: .Git { url: "https://github.com/R3DIANCE/exudate.git", tag: "v0.4.0", path: "exudate" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["exudate", "schedule"], caps: [.Clock] }
@@ -45,7 +45,7 @@ Package {
 Then run `blood pkg lock` and `blood run main`. Without a line `caps`, your own code may use everything; add one to restrict it. Or let Blood write the lines; it lists the `grants` to add before it changes anything:
 
 ```sh
-blood pkg add github:R3DIANCE/exudate@v0.3.0 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:R3DIANCE/exudate@v0.4.0 --path exudate --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 ## A small API
@@ -185,7 +185,7 @@ fn main() fails { std.os.Errno, exudate.ServeError, exudate.kit.BadRate } {
 }
 ```
 
-Both ways are equally fast: see [BENCHMARKS.md](https://github.com/R3DIANCE/exudate/blob/main/BENCHMARKS.md). `exudate.AlsoRoutes(exudate.get(..) { .. })` adds functions to an app with services.
+A service is also a little faster: functions and `run` take 0.2 to 0.5 us longer per request, which is 3 to 6% for a route that does nothing else. [BENCHMARKS.md](https://github.com/R3DIANCE/exudate/blob/main/BENCHMARKS.md) says why. `exudate.AlsoRoutes(exudate.get(..) { .. })` adds functions to an app with services.
 
 The compiler checks the stack: a layer that needs a session store does not compile without one. It cannot see what a function uses, so `c.session` without a sessions layer is found when it runs: the answer is 500, and `std.Log` says why.
 

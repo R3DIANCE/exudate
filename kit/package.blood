@@ -3,7 +3,7 @@
 /// queues and events. No access to the host. Signing builds on Blood's unaudited std.crypto.
 Package {
     name: "exudate.kit"
-    version: "0.3.0"
+    version: "0.4.0"
     caps: []
     batches: [
         Batch { name: "kit", include: ["kit/*.blood"], exclude: ["kit/*_tests.blood"] }

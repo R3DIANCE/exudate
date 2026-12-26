@@ -34,6 +34,24 @@ python tools/http_bench.py servers.json path/to/oha 7 1
 
 `servers.json` maps names to commands: `{"exudate": ["/full/path/build/server"], "Blood's loop": ["/full/path/build/server", "std"]}`.
 
+## Functions or a service
+
+The same app twice, [bench/forms.blood](bench/forms.blood): with functions, `Usual` and `run`, and with a typed service, every layer by its name and `serve`. Linux with io_uring, 64 connections, one job of nine rounds in changing order ([run 51964427887](https://github.com/R3DIANCE/exudate/actions/runs/51964427887)), Intel Xeon 6975P-C:
+
+| Request | Service, requests/s | Functions, requests/s | Difference | us per request, both |
+| --- | --- | --- | --- | --- |
+| Text | 213,639 (210,831 to 219,087) | 207,457 (204,155 to 210,525) | -2.9% | 4.67, 4.89 |
+| Path and query, JSON out | 207,737 (205,048 to 211,628) | 201,156 (199,074 to 205,489) | -3.2% | 4.83, 4.99 |
+| JSON in, checked, JSON out | 208,204 (205,033 to 212,374) | 201,330 (200,120 to 206,249) | -3.3% | 4.82, 4.97 |
+
+On an AMD EPYC 7763 it was 3 to 6% ([run 51963351167](https://github.com/R3DIANCE/exudate/actions/runs/51963351167)). That is 0.2 to 0.5 us per request. A function gets the request, the caller and the session handed over, because a stored function in Blood cannot use services: this costs about half of it, in copies and two short locks around the shared state. The other half comes from `run`, which puts its layers together inside a function, where the compiler merges less. A typed service with `run` has only that part.
+
+Memory is the same: 3.3 MiB under this load. The program is 947,144 bytes instead of 934,264, 1.4% more. On Windows the README's `hello` is 854,528 bytes with functions and 795,648 with a service, and its Notes 1,370,112 and 1,329,152.
+
+```sh
+gh workflow run forms -f rounds=9
+```
+
 ## Which way won
 
 Times are the median per operation.
