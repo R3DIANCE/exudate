@@ -178,7 +178,8 @@ test "a session can live in the cookie itself" {
     provide { std.sys.Host, exudate.Visit.Live, exudate.Session.Live, Shop, exudate.CookieSessions(exudate.SessionsConfig {}, [old.clone()]) } {
         let first = get("/login")
         kept = cookie(first)
-        assert !kept.contains("ada")
+        // Encrypted text can show the three letters by chance, but hardly twice.
+        assert !(kept.contains("ada") && cookie(get("/login")).contains("ada"))
         assert body(get("/show", kept)) == "ada -"
         assert body(get("/show", kept.replace("session=", "session=A"))) == "- -"
         assert get("/logout", kept).header("Set-Cookie") is .Some(_)

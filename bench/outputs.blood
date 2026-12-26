@@ -36,7 +36,29 @@ priv fn squeeze(mut r: Report) {
             let _ = std.compress.gzip.compress_level_with_scratch_into(body, 4, mut scratch, mut out)
             out.len()
         })
+        r.time(g, "gzip 1, buffers kept", { =>
+            out.clear()
+            let _ = std.compress.gzip.compress_level_with_scratch_into(body, 1, mut scratch, mut out)
+            out.len()
+        })
     }
+}
+
+/// Reads a document of any shape, turns its list around, and writes it.
+priv fn documents(mut r: Report) {
+    let text = page(200)
+    let g = "JSON of any shape, ${text.len()} bytes, reversed"
+    r.time(g, "exudate.kit.Json", { =>
+        let v = std.json.decode<exudate.kit.Json>(text) catch { _ => return 0 }
+        v.reverse(v.root())
+        std.json.encode(v).len()
+    })
+    r.time(g, "std.json.Value", { =>
+        let v = std.json.decode<std.json.Value>(text) catch { _ => return 0 }
+        let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..v.len() { if v.at_view(v.len() - 1 - i) is .Some(x) { out.push(x.clone()) } }
+        std.json.encode(std.json.Value.List { items: move out }).len()
+    })
 }
 
 priv fn ids(mut r: Report) needs { std.sys.Random, std.sys.Clock } {

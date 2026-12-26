@@ -16,6 +16,9 @@ program() {
     on { text = text $0 "\n"; if ($0 ~ /^fn main\(/) main = 1 }' "$1"
 }
 
+# The package.blood of the main README, with this commit in place of the released tag.
+pasted() { awk '/^```/ { on = 0 } /^Package \{/ { on = 1 } on' "$here/README.md" | sed 's/tag: "[^"]*"/rev: "@SHA@"/'; }
+
 # ask WANTED CURL_ARGS..: runs ./app, and looks for WANTED in what it answers.
 ask() {
   wanted=$1; shift
@@ -33,7 +36,9 @@ ask() {
 
 for p in kit data exudate observe socket; do
   mkdir -p "$dir/$p" && cd "$dir/$p"
-  sed "s|@SHA@|$sha|; s|https://github.com/R3DIANCE/exudate.git|$repo|" "$here/tools/$p.package.blood" > package.blood
+  # That of the main package is the one its README tells people to paste.
+  if [ $p = exudate ]; then pasted > package.txt; else cat "$here/tools/$p.package.blood" > package.txt; fi
+  sed "s|@SHA@|$sha|; s|https://github.com/R3DIANCE/exudate.git|$repo|" package.txt > package.blood
   grep -q "$sha" package.blood
   echo 'fn main() {}' > main.blood
   "$blood" pkg lock

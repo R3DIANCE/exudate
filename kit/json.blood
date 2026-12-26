@@ -303,6 +303,7 @@ priv fn json_hex(bytes: [u8], at: u64) -> Option<u32> {
 }
 
 /// Takes the escapes out of a text where it stands, and returns its new length. It never grows.
+@overflow(wrap)
 priv fn json_unescape(mut text: Vec<u8>, off: u64, len: u64) -> u64 {
     let r = off
     let w = off
@@ -310,6 +311,18 @@ priv fn json_unescape(mut text: Vec<u8>, off: u64, len: u64) -> u64 {
     while r < end {
         let c = text[r]
         if c != '\\' {
+            // Eight bytes at a time while none of them begins an escape. All are read before any is
+            // written, and what is written lies before what is still to be read.
+            if r + 8 <= end {
+                let x = std.bytes.load_u64_le(text.view_of(), r)
+                let y = x ^ 0x5c5c_5c5c_5c5c_5c5c
+                if (y - 0x0101_0101_0101_0101) & ~y & 0x8080_8080_8080_8080 == 0 {
+                    std.bytes.store_u64_le_slice(mut text[..], w, x)
+                    r += 8
+                    w += 8
+                    continue
+                }
+            }
             text[w] = c
             r += 1
             w += 1

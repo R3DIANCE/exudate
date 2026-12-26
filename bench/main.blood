@@ -23,6 +23,7 @@ pub fn main() fails { std.sys.IoError } {
             if only == "" || only == "origins" { origins(mut r) }
             if only == "" || only == "tags" { tags(mut r) }
             if only == "" || only == "squeeze" { squeeze(mut r) }
+            if only == "" || only == "documents" { documents(mut r) }
             if only == "" || only == "ids" { ids(mut r) }
             if only == "" || only == "headers" { headers(mut r) }
             if only == "" || only == "escaping" { escaping(mut r) }

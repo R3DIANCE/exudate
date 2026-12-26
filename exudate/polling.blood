@@ -208,14 +208,23 @@ priv fn serve_seat(mut f: Floor, i: u64, now: http.Now, mut poller: std.sys.Poll
     let reading = f.listens(i)
     let writing = full
     if reading != f.seats[i].reading || writing != f.seats[i].writing {
-        let want = if reading { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
-        if writing { want = want.with(.Writable) }
-        let token = std.sys.Token { raw: http.uring.user_data(TAG_SEAT, f.seats[i].gen, i) }
-        if (try std.sys.Poll.modify(mut poller, f.seats[i].fd, token, want)).is_err() { return drop_seat(mut f, i, now, mut poller) }
+        if !look_for(mut poller, f.seats[i].fd, std.sys.Token { raw: http.uring.user_data(TAG_SEAT, f.seats[i].gen, i) }, reading, writing, f.seats[i].reading || f.seats[i].writing) {
+            return drop_seat(mut f, i, now, mut poller)
+        }
         f.seats[i].reading = reading
         f.seats[i].writing = writing
     }
     f.arm(i)
+}
+
+/// Tells the poller what to look for at a socket. It takes no socket without anything to look for, so
+/// that one leaves it until there is something again.
+priv fn look_for(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, reading: bool, writing: bool, known: bool) -> bool needs { std.sys.Poll } {
+    if !reading && !writing { return (try std.sys.Poll.deregister(mut poller, fd)).is_ok() }
+    let want = if reading { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    if writing { want = want.with(.Writable) }
+    let done = if known { try std.sys.Poll.modify(mut poller, fd, token, want) } else { try std.sys.Poll.register(mut poller, fd, token, want) }
+    done.is_ok()
 }
 
 /// Starts and stops looking at sockets of the app.

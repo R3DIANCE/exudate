@@ -72,6 +72,21 @@ test "nobody can slip a request past the server" {
     }
 }
 
+test "many requests may follow one that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            same(mut wrong, bodies(talk(port, "${ask_for("/nap/50")}${ask_for("/fast/1").repeat(3_000)}${last_for("/fast/2")}")), "n50 ${"f1 ".repeat(3_000)}f2")
+            // More than the server reads while the first one waits.
+            let body = "{\"text\":\"${"x".repeat(300_000)}\"}"
+            let big = "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+            same(mut wrong, bodies(talk(port, "${ask_for("/nap/50")}$big${last_for("/fast/2")}")), "n50 $body f2")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
 test "requests may come in any pieces" {
     provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
         let wrong = with_slow(exudate.ServeConfig {}, 0, { port =>

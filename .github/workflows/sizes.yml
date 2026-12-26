@@ -31,12 +31,13 @@ jobs:
           print(json.dumps([{'id': i, 'name': 'Alpha Widget', 'category': 'electronics', 'price': 328, 'quantity': 15, 'active': True, 'tags': ['sale', 'popular'], 'rating': {'score': 48, 'count': 53}} for i in range(2000)]))" > data.json
           sudo apt-get update -qq; sudo apt-get install -y -qq wrk >/dev/null
       - name: Measure
+        env: { PATHS: "${{ inputs.paths }}" }
         run: |
           lscpu | grep "Model name"; port=9000
           for round in $(seq ${{ inputs.rounds }}); do
             for way in $(printf '%s\n' ${{ inputs.ways }} | shuf); do
               port=$((port + 1)); taskset -c 0,1 ../built/${way#*@} $port data.json ${way%@*} & p=$!; sleep 1
-              for path in ${{ inputs.paths }}; do
+              for path in $PATHS; do
                 a=($(awk '{print $14, $15, $10}' /proc/$p/stat))
                 taskset -c 2,3 wrk -t2 -c64 -d4s --latency "http://127.0.0.1:$port$path" > wrk.txt
                 b=($(awk '{print $14, $15, $10}' /proc/$p/stat))
