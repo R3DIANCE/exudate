@@ -82,7 +82,7 @@ fn priced(x: Item, m: i64) -> Priced {
 fn turn(mut doc: exudate.kit.Json, at: exudate.kit.JsonAt, k: u64) {
     doc.reverse(at)
     doc.rotate(at, k)
-    for i in 0..doc.len(at) { if doc.item(at, i) is .Some(x) { turn(mut doc, x, k) } }
+    for i in 0..doc.len(at) { if doc.item(at, i) is .Some(x) { if doc.len(x) > 0 { turn(mut doc, x, k) } } }
 }
 
 test "lists are reversed, then turned" {

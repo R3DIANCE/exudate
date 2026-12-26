@@ -26,6 +26,7 @@ priv fn poll_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor,
     let shut: Option<u64> = .None
     let buffer = std.bytes.Bytes.with_capacity(READ_SIZE)
     let ready: Vec<std.sys.PollEvent> = []
+    let more: Vec<std.sys.PollEvent> = []
     let again: Vec<u64> = []
     let dates = http.DateCache.new()
     let now = dates.now()
@@ -63,7 +64,13 @@ priv fn poll_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor,
         now = dates.now()
         let turn = std.mem.replace(mut again, [])
         for i in turn { if f.seats[i].fd >= 0 { serve_seat(mut f, i, now, mut poller, mut again) } }
+        let looked = std.sys.Clock.now()
         for e in ready {
+            if f.stuck > 0 && std.sys.Clock.now() - looked > TOGETHER_NS {
+                now = dates.now()
+                send_rest(mut f, now, mut poller, mut more, mut again)
+                looked = std.sys.Clock.now()
+            }
             if e.token == std.sys.WAKE_TOKEN {
                 for one in move Crew.collect() { if f.deliver(move one, now) is .Some(i) { serve_seat(mut f, i, now, mut poller, mut again) } }
                 continue
@@ -102,6 +109,21 @@ priv fn poll_loop(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor,
             if f.ring_out(i, now) { serve_seat(mut f, i, now, mut poller, mut again) } else { drop_seat(mut f, i, now, mut poller) }
         }
     }
+}
+
+/// Goes on with replies that did not fit into their sockets, in the middle of a turn. All other news
+/// comes again with the next one.
+priv fn send_rest(mut f: Floor, now: http.Now, mut poller: std.sys.Poller, mut more: Vec<std.sys.PollEvent>, mut again: Vec<u64>) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if (try std.sys.Poll.wait(mut poller, mut more, .Some(0))).is_err() { return }
+    for e in more {
+        let i = http.uring.slot(e.token.raw)
+        if e.token == std.sys.WAKE_TOKEN {
+            for one in move Crew.collect() { if f.deliver(move one, now) is .Some(k) { serve_seat(mut f, k, now, mut poller, mut again) } }
+        } else if e.writable && http.uring.tag(e.token.raw) == TAG_SEAT && i < f.seats.len() && f.seats[i].gen == http.uring.gen(e.token.raw) && f.seats[i].writing {
+            serve_seat(mut f, i, now, mut poller, mut again)
+        }
+    }
+    more.clear()
 }
 
 /// Nothing of a request is there, and nothing of a reply.
@@ -212,6 +234,7 @@ priv fn serve_seat(mut f: Floor, i: u64, now: http.Now, mut poller: std.sys.Poll
             return drop_seat(mut f, i, now, mut poller)
         }
         f.seats[i].reading = reading
+        if writing != f.seats[i].writing { f.stuck = if writing { f.stuck + 1 } else { f.stuck - 1 } }
         f.seats[i].writing = writing
     }
     f.arm(i)

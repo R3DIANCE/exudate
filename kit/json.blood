@@ -53,12 +53,14 @@ pub fn Json.kind(d: Json, at: JsonAt) -> std.json.Kind {
 }
 
 /// How many items a list has, or members an object. 0 for everything else.
+@inline(always)
 pub fn Json.len(d: Json, at: JsonAt) -> u64 {
     let n = d.nodes[at.n.to_u64()]
     match n.kind { JSON_LIST => n.len.to_u64(), JSON_OBJECT => n.len.to_u64() / 2, _ => 0 }
 }
 
 /// Item `i` of a list, or the value of member `i` of an object.
+@inline(always)
 pub fn Json.item(d: Json, at: JsonAt, i: u64) -> Option<JsonAt> {
     if i >= d.len(at) { return .None }
     let n = d.nodes[at.n.to_u64()]

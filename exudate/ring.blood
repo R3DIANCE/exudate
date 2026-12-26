@@ -15,9 +15,6 @@ priv const DOORS: u64 = 8
 priv const MOST_RESULTS: u64 = 4_096
 /// Bytes that may arrive while the client does not read its replies.
 priv const UNREAD: u64 = 262_144
-/// Nanoseconds that a finished reply may wait for those of others. Handlers that take long would hold
-/// it up, and with it what is left of a reply that did not fit into the socket.
-priv const TOGETHER_NS: u64 = 300_000
 
 /// The ring, and what belongs to the loop and not to a seat.
 priv struct Rig {

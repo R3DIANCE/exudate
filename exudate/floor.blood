@@ -5,6 +5,9 @@ namespace exudate
 
 /// Waits that end within so many nanoseconds wake the loop once.
 priv const TOGETHER: u64 = 50_000
+/// Nanoseconds that a finished reply may wait for those of others. Handlers that take long would hold
+/// it up, and with it what is left of a reply that did not fit into the socket.
+priv const TOGETHER_NS: u64 = 300_000
 /// Bytes a connection may send ahead while its request waits.
 priv const AHEAD: u64 = 65_536
 /// A socket closed while bytes arrive is reset, and the last reply can be lost with it. So a client that
@@ -59,6 +62,8 @@ pub struct Floor {
     parked: u64 = 0,
     /// Connections that may go on sending for longer after their last reply.
     patient: u64 = 0,
+    /// Connections whose reply did not fit into the socket.
+    stuck: u64 = 0,
     /// When connections have taken too long, in milliseconds.
     timers: http.TimerWheel = http.TimerWheel.new(),
     /// When waits end, in nanoseconds, with their seats. A heap: the first is the next.
@@ -149,7 +154,10 @@ pub fn Floor.clear(mut f: Floor, i: u64) {
     f.seats[i].held = []
     f.seats[i].waiting = false
     f.seats[i].reading = false
-    f.seats[i].writing = false
+    if f.seats[i].writing {
+        f.seats[i].writing = false
+        f.stuck -= 1
+    }
     f.seats[i].sending = false
     f.seats[i].shut = false
     f.seats[i].late = 0
