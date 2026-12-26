@@ -153,7 +153,7 @@ priv fn got_bytes(mut f: Floor, i: u64, e: std.sys.UringCqe, now: http.Now, mut 
     let known = i < f.seats.len() && f.seats[i].gen == http.uring.gen(e.user_data) && f.seats[i].fd >= 0
     if (e.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
         let buffer = (e.flags >> 16).to_u16()
-        if known && !f.seats[i].closing && e.res > 0 { ring.copy_buf_into(buffer, e.res.to_u32(), mut f.seats[i].conn.rx) }
+        if known && !f.seats[i].closing && !f.seats[i].shut && e.res > 0 { ring.copy_buf_into(buffer, e.res.to_u32(), mut f.seats[i].conn.rx) }
         ring.recycle_buf(buffer)
     }
     if !known { return }
@@ -162,7 +162,9 @@ priv fn got_bytes(mut f: Floor, i: u64, e: std.sys.UringCqe, now: http.Now, mut 
         f.seats[i].recv_ends = false
     }
     if f.seats[i].closing { return end_seat(mut f, i) }
-    if e.res > 0 {
+    if e.res > 0 && f.seats[i].shut {
+        if !f.too_late(i, e.res.to_u64(), now) { return part_with(mut f, i, now, mut ring) }
+    } else if e.res > 0 {
         // Replies that are on their way go first. What comes after the last one is dropped.
         if !(f.seats[i].conn.phase() is .Writing { keep: true, .. }) { f.answer(i, now) }
     } else if e.res == 0 && f.unsent(i) && f.seats[i].held.len() == 0 {
@@ -232,7 +234,7 @@ priv fn attend(mut f: Floor, i: u64, now: http.Now, mut ring: std.sys.Uring, mut
             f.answer(i, now)
         } else {
             if f.seats[i].ended || f.draining && idle(f, i) { return part_with(mut f, i, now, mut ring) }
-            if phase is .Closing { .. } { shut_down(f.seats[i].fd) }
+            if phase is .Closing { .. } { f.say_bye(i, now) }
             break
         }
     }

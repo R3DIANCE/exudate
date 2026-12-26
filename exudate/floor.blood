@@ -7,6 +7,10 @@ namespace exudate
 priv const TOGETHER: u64 = 50_000
 /// Bytes a connection may send ahead while its request waits.
 priv const AHEAD: u64 = 65_536
+/// A client that goes on sending after its last reply may do so for this many times `linger_ms`, and
+/// for this many bytes. A socket closed while bytes arrive is reset, and the reply can be lost with it.
+priv const LINGERS: u64 = 15
+priv const LINGER_BYTES: u64 = 67_108_864
 
 priv struct Seat {
     fd: i32 = -1,
@@ -18,8 +22,12 @@ priv struct Seat {
     waiting: bool = false,
     /// Whether the connection goes on after the held ones.
     keep: bool = true,
-    /// By when the client has to take what is written while requests are held.
+    /// By when the client has to take what is written while requests are held. After the last reply, by
+    /// when it has to stop sending.
     due: u64 = 0,
+    /// Our side of the connection is shut, and so many bytes came since.
+    shut: bool = false,
+    late: u64 = 0,
     /// What the loop waits for on the socket.
     reading: bool = false,
     writing: bool = false,
@@ -136,6 +144,8 @@ pub fn Floor.clear(mut f: Floor, i: u64) {
     f.seats[i].reading = false
     f.seats[i].writing = false
     f.seats[i].sending = false
+    f.seats[i].shut = false
+    f.seats[i].late = 0
     f.seats[i].recv_ends = false
     f.seats[i].fd = -1
     f.seats[i].gen = if f.seats[i].gen >= http.uring.GEN_MASK { 1 } else { f.seats[i].gen + 1 }
@@ -150,6 +160,27 @@ pub fn Floor.unsent(f: Floor, i: u64) -> bool { f.seats[i].sending || f.seats[i]
 pub fn Floor.listens(f: Floor, i: u64) -> bool {
     if f.seats[i].held.len() > 0 { return f.seats[i].conn.rx.len() - f.seats[i].conn.at < AHEAD }
     match f.seats[i].conn.phase() { .Reading { .. } | .Closing { .. } => true, _ => false }
+}
+
+/// The last reply is out. Tells the client so, and waits for it to close its side.
+pub fn Floor.say_bye(mut f: Floor, i: u64, now: http.Now) needs { std.sys.Net } {
+    if f.seats[i].shut { return }
+    f.seats[i].shut = true
+    f.seats[i].due = now.ms + LINGERS * f.cfg.linger_ms
+    f.seats[i].conn.rx = std.bytes.Bytes.new()
+    f.seats[i].conn.at = 0
+    let fd = std.os.from_raw(f.seats[i].fd)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Bytes came after the last reply. They are dropped. False when it is enough.
+pub fn Floor.too_late(mut f: Floor, i: u64, n: u64, now: http.Now) -> bool {
+    f.seats[i].late += n
+    let most = if f.cfg.linger_max_bytes > 0 { f.cfg.linger_max_bytes } else { LINGER_BYTES }
+    if f.seats[i].late >= most || now.ms >= f.seats[i].due { return false }
+    f.seats[i].conn.set_phase(.Closing { until_ms: std.num.min(now.ms + f.cfg.linger_ms, f.seats[i].due) })
+    true
 }
 
 /// Answers the whole requests that have arrived.

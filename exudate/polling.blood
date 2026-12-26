@@ -147,6 +147,7 @@ priv fn take_in(mut f: Floor, i: u64, now: http.Now, mut buffer: std.bytes.Bytes
     match got {
         .Ok(n) => {
             if n == 0 { return false }
+            if f.seats[i].shut { return f.too_late(i, n, now) }
             f.seats[i].conn.rx.push_bytes(buffer.view_of())
             f.answer(i, now)
             true
@@ -194,7 +195,7 @@ priv fn serve_seat(mut f: Floor, i: u64, now: http.Now, mut poller: std.sys.Poll
             if !f.unsent(i) && f.seats[i].held.len() == 0 { break }
         } else {
             if f.draining && idle(f, i) { return drop_seat(mut f, i, now, mut poller) }
-            if phase is .Closing { .. } { shut_down(f.seats[i].fd) }
+            if phase is .Closing { .. } { f.say_bye(i, now) }
             break
         }
         rounds += 1
@@ -215,12 +216,6 @@ priv fn serve_seat(mut f: Floor, i: u64, now: http.Now, mut poller: std.sys.Poll
         f.seats[i].writing = writing
     }
     f.arm(i)
-}
-
-priv fn shut_down(raw: i32) needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw)
-    std.sys.Net.shutdown_write(fd) ?? ()
-    let _ = std.os.into_raw(move fd)
 }
 
 /// Starts and stops looking at sockets of the app.
