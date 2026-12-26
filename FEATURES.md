@@ -6,7 +6,7 @@ What exudate offers for the common tasks of a web framework, and what is missing
 - **package**: Blood or one of its packages does it, and exudate works with it. A test here covers it only where the note says so.
 - **not done**: missing, with the reason.
 
-Of 114 features, 61 are done, 26 come from a package and 27 are not done.
+Of 116 features, 63 are done, 26 come from a package and 27 are not done.
 
 ## Routing
 
@@ -162,6 +162,8 @@ Of 114 features, 61 are done, 26 come from a package and 27 are not done.
 | Tests without a socket | package | `http.call` |
 | Test client with cookies | done | `Browser` |
 | One server on every core | done | `on_cores`. Only Linux spreads the connections |
+| Handlers that wait without holding up others | done | `sleep`, `work`, `readable`. The handler runs again after a wait |
+| io_uring on Linux | done | The default where the system allows it, epoll elsewhere |
 | Command line tool, generators | not done | The compiler and `blood pkg` do most of it |
 | Hot reload, REPL, dev server | not done | Not written |
 | Hosting presets | not done | A server is one file to copy |
