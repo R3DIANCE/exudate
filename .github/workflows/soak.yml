@@ -28,6 +28,8 @@ jobs:
           curl -fsSL --retry 5 -o dataset.json "https://raw.githubusercontent.com/http-arena/HttpArena/$HTTPARENA/data/dataset.json"
       - run: python3 arena/soak.py big ./server dataset.json 40000
         if: always()
+      - run: python3 arena/soak.py late ./server dataset.json 6400
+        if: always()
       - run: python3 arena/soak.py fuzz ./server dataset.json ${{ inputs.cases }}
       # Docker's own rules forbid io_uring. The server has to notice, and serve with epoll.
       - name: Without io_uring

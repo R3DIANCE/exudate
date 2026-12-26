@@ -140,6 +140,46 @@ test "slow and silent clients are dropped" {
     }
 }
 
+/// Sends the refused request `text`, then a piece every 20 ms until nobody takes them any more or `ms` are over.
+/// Returns how it went, and what came back.
+fn talk_on(port: u16, text: str, ms: u64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let how = "sent"
+    try {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, text)?
+        let end = std.sys.Clock.now() + ms * 1_000_000
+        while std.sys.Clock.now() < end {
+            std.sys.Clock.sleep(std.time.millis(20))
+            if (try std.sys.Net.send(fd, "x".repeat(5_000))).is_err() {
+                how = "cut"
+                break
+            }
+        }
+        while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
+    } catch { _ => {} }
+    "$how ${bodies(std.text.from_utf8_lossy(got.view_of()))}"
+}
+
+test "a refusal reaches a client that goes on sending" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
+        // The server waits 100 ms for more, and 1,500 in all.
+        let options = http.ServeOptions { tick_ms: .Some(5), drain_ms: 100, config: http.Config { linger_ms: 100 } }
+        let wrong = with_options(options, exudate.ServeConfig {}, 0, { port =>
+            let wrong: Vec<str> = []
+            same(mut wrong, talk_on(port, "GET /${"x".repeat(100_000)}", 600), "sent 431")
+            same(mut wrong, talk_on(port, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 90000000\r\n\r\n", 600), "sent 413")
+            let from = std.sys.Clock.now()
+            yes(mut wrong, talk_on(port, "GET /${"x".repeat(100_000)}", 8_000).starts_with("cut"), "it goes on for ever")
+            let took = (std.sys.Clock.now() - from) / 1_000_000
+            yes(mut wrong, took > 1_300 && took < 5_000, "cut after $took ms")
+            wrong
+        })?
+        assert wrong == []
+    }
+}
+
 test "there is a limit to connections" {
     provide { std.sys.Host, std.tasks.PoolTasks, Tally.Live } {
         for queue in [false, true] {

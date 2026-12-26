@@ -3,6 +3,7 @@
 
   soak.py fuzz SERVER DATASET CASES [WAY..]     same damaged input to every way of serving; replies must agree
   soak.py big SERVER DATASET COUNT [WAY..]      requests far too long; the refusal must reach the client
+  soak.py late SERVER DATASET COUNT [WAY..]     the same, from clients that go on sending for seconds
   soak.py soak SERVER DATASET MINUTES WAY       good, slow, rude and broken clients at once; memory must not grow
 
 A WAY is an argument of the server: std (the loop of Blood's http), poll or ring. SEED=n repeats a run."""
@@ -223,6 +224,48 @@ def big(exe, data, count, ways):
     return 1 if failed else 0
 
 
+def late_part(port, seed, count, out):
+    """Goes on sending what was refused long ago, in pieces, and only then looks for the reply."""
+    r, done = random.Random(seed), {}
+    for i in range(count):
+        kind = r.choice(["line", "body", "headers"])
+        size, pause = r.randrange(30_000, 400_000), r.choice([0, 0.001, 0.01, 0.1, 0.4, 0.9])
+        if kind == "line": ask = b"GET /" + b"x" * size + b" HTTP/1.1\r\nHost: x\r\n\r\n"
+        elif kind == "body": ask = b"POST /baseline11 HTTP/1.1\r\nHost: x\r\nContent-Length: 90000000\r\n\r\n" + b"x" * size
+        else: ask = b"GET / HTTP/1.1\r\nHost: x\r\n" + b"X-A: b\r\n" * (size // 8) + b"\r\n"
+        piece = len(ask) // r.randrange(2, 10) + 1
+        got, step, from_ = b"", "ok", time.monotonic()
+        try:
+            with dial(port, 40) as s:
+                try:
+                    for at in range(0, len(ask), piece):
+                        s.sendall(ask[at:at + piece]); time.sleep(pause)
+                except OSError as e: step = f"send {type(e).__name__}"
+                while b := s.recv(65536): got += b
+        except OSError as e: step = step if step != "ok" else f"receive {type(e).__name__}"
+        if not got.startswith(b"HTTP/1.1 4"): step += ", no reply"
+        long = "over 2 s" if time.monotonic() - from_ > 2 else "under 2 s"
+        done[long, step] = done.get((long, step), 0) + 1
+    out.put(done)
+
+
+def late(exe, data, count, ways):
+    failed = 0
+    for way in ways:
+        s, out = Server(exe, data, way), mp.Queue()
+        ps = [mp.Process(target=late_part, args=(s.port, i, count // 64, out)) for i in range(64)]
+        for p in ps: p.start()
+        all_ = {}
+        for _ in ps:
+            for k, v in out.get().items(): all_[k] = all_.get(k, 0) + v
+        for p in ps: p.join()
+        s.stop()
+        print(way, *(f"{k[0]}: {k[1]}: {v};" for k, v in sorted(all_.items())), flush=True)
+        # Blood's own loop is there to compare with.
+        if way != "std": failed += sum(v for k, v in all_.items() if k[1] != "ok")
+    return 1 if failed else 0
+
+
 # --- soak ---
 
 def polite(port, r, count):
@@ -347,4 +390,5 @@ if __name__ == "__main__":
     exe, data = os.path.abspath(exe), os.path.abspath(data)
     if what == "fuzz": sys.exit(fuzz(exe, data, int(n), ways or ["std", "poll", "ring"]))
     if what == "big": sys.exit(big(exe, data, int(n), ways or ["std", "poll", "ring"]))
+    if what == "late": sys.exit(late(exe, data, int(n), ways or ["std", "poll", "ring"]))
     sys.exit(soak(exe, data, float(n), ways[0]))
