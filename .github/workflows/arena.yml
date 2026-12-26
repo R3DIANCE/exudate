@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - &arena
         name: HttpArena at the pinned commit
         run: |
@@ -46,7 +46,7 @@ jobs:
       fail-fast: false
       matrix: { profile: "${{ fromJson(inputs.profiles) }}" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - *arena
       - run: lscpu | grep -E "Model name|Thread|Core|MHz|^CPU\(s\)"; free -g
       - name: Measure
@@ -56,6 +56,6 @@ jobs:
         if: inputs.perf != '0' && matrix.profile == 'baseline'
         env: { ENTRIES: "${{ inputs.entries }}", SECONDS_EACH: "${{ inputs.perf }}" }
         run: bash arena/perf.sh ../ha "$SECONDS_EACH" $ENTRIES
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with: { name: "${{ matrix.profile }}", path: "${{ matrix.profile }}.json" }

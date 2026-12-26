@@ -110,6 +110,9 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
             if (rig.sends || rig.light > 0) && std.sys.Clock.now() - rig.given > TOGETHER_NS {
                 now = dates.now()
                 hand_over(mut f, now, mut ring, mut rig)
+                // New connections and timers get their turn too.
+                seen = MOST_RESULTS
+                break
             }
             let e = rig.take(mut ring)
             if !e.ok { break }
@@ -167,6 +170,13 @@ priv fn hand_over(mut f: Floor, now: http.Now, mut ring: std.sys.Uring, mut rig:
     rig.sends = false
     rig.light = 0
     let _ = ring.submit_and_wait(0)
+    if rig.next > MOST_RESULTS {
+        // What was looked at goes, even if there is always more.
+        let rest: Vec<std.sys.UringCqe> = []
+        for k in rig.next..rig.later.len() { rest.push(rig.later[k]) }
+        rig.later = move rest
+        rig.next = 0
+    }
     while true {
         let e = ring.pop_cqe()
         if !e.ok { break }

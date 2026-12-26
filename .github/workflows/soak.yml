@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - &build
         name: Build the arena server
         run: |
@@ -49,7 +49,7 @@ jobs:
       fail-fast: false
       matrix: { way: "${{ fromJSON(inputs.ways) }}" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - *build
       - run: python3 arena/soak.py soak ./server dataset.json ${{ inputs.minutes }} ${{ matrix.way }}
   # The tests of the loops again and again, on a machine that is busy.
@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - *build
       - run: |
           export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=/usr/bin/clang-18

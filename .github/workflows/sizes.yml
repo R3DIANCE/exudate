@@ -5,6 +5,8 @@ on:
     inputs:
       rounds: { default: "5" }
       paths: { default: "/baseline11?a=13&b=42 /json/50 /json/400 /json/2000" }
+      conns: { default: "64" }
+      header: { description: "One more header of the requests", default: "Accept: */*" }
       ways: { description: "What takes turns: std, poll or ring, each with @COMMIT", default: "std@main poll@main ring@main" }
 permissions: { contents: read }
 env: { BLOOD: 0.0.23 }
@@ -14,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - name: Build
         run: |
@@ -31,7 +33,7 @@ jobs:
           print(json.dumps([{'id': i, 'name': 'Alpha Widget', 'category': 'electronics', 'price': 328, 'quantity': 15, 'active': True, 'tags': ['sale', 'popular'], 'rating': {'score': 48, 'count': 53}} for i in range(2000)]))" > data.json
           sudo apt-get update -qq; sudo apt-get install -y -qq wrk >/dev/null
       - name: Measure
-        env: { PATHS: "${{ inputs.paths }}" }
+        env: { PATHS: "${{ inputs.paths }}", HEADER: "${{ inputs.header }}" }
         run: |
           lscpu | grep "Model name"; port=9000
           # A server that is left over would keep the step waiting.
@@ -40,10 +42,10 @@ jobs:
               port=$((port + 1)); taskset -c 0,1 ../built/${way#*@} $port data.json ${way%@*} & p=$!; sleep 1
               for path in $PATHS; do
                 a=($(awk '{print $14, $15, $10}' /proc/$p/stat))
-                taskset -c 2,3 wrk -t2 -c64 -d4s --latency "http://127.0.0.1:$port$path" > wrk.txt
+                taskset -c 2,3 wrk -t2 -c${{ inputs.conns }} -d4s --latency -H "$HEADER" "http://127.0.0.1:$port$path" > wrk.txt
                 b=($(awk '{print $14, $15, $10}' /proc/$p/stat))
                 n=$(grep -oE '[0-9]+ requests in' wrk.txt | cut -d' ' -f1)
-                size=$(curl -s "http://127.0.0.1:$port$path" | wc -c)
+                size=$(curl -s -H "$HEADER" "http://127.0.0.1:$port$path" | wc -c)
                 echo "R $size $way $((n / 4)) $(( (b[0] - a[0]) * 10000000 / n )) $(( (b[1] - a[1]) * 10000000 / n )) $(( (b[2] - a[2]) * 100 / n )) $(grep -E '^ +(50|99)%' wrk.txt | tr -d ' ' | sed 's/.*%//' | paste -sd ' ')"
               done
               kill $p; wait $p || true
