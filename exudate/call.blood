@@ -11,18 +11,14 @@ pub struct Stop { pub status: u16 }
 /// a route needs.
 pub struct Call {
     pub req: http.Request,
-    /// What stands in the path, decoded.
-    priv params: Vec<str> = [],
-    priv who: Option<Caller> = .None,
-    priv id: str = "",
-    priv nonce: str = "",
-    priv language: str = "",
-    priv issues: Vec<exudate.kit.Issue> = [],
+    /// What stands in the path, decoded. Most paths have one part, which needs no list.
+    priv first: str = "",
+    priv others: Vec<str> = [],
+    priv front: Front = Front {},
     priv reply: Option<http.Response> = .None,
     /// Header lines for the reply.
     priv lines: str = "",
-    /// The waits that are over, how many of them this run has come to, and the one it stopped for.
-    priv waited: Vec<Waited> = [],
+    /// How many of the finished waits this run has come to, and the one it stopped for.
     priv at: u64 = 0,
     priv ask: Option<Wait> = .None,
     priv state: SessionState = SessionState {},
@@ -34,7 +30,7 @@ pub struct Call {
 /// in it never gets here: it is answered with 400 or 404, as for typed services.
 pub fn Call.path(c: Call, name: str) -> str {
     let slot = slot_of(c.req.pattern, name) catch { NoSlot {} => return "" }
-    if slot < c.params.len() { c.params[slot].clone() } else { "" }
+    if slot == 0 { c.first.clone() } else if slot <= c.others.len() { c.others[slot - 1].clone() } else { "" }
 }
 
 /// The same as a whole number. Anything else is answered with 404.
@@ -57,7 +53,7 @@ pub fn Call.input<T: std.Json + exudate.kit.Valid>(mut c: Call) -> Result<T, Sto
     let value = c.body<T>()?
     let found = exudate.kit.issues(value)
     if found.len() > 0 {
-        c.issues = move found
+        c.front.issues = move found
         return .Err(c.no(422))
     }
     .Ok(value)
@@ -75,17 +71,17 @@ pub fn Call.body<T: std.Json>(mut c: Call) -> Result<T, Stop> {
 }
 
 /// Who calls, when a sign-in layer such as [[Keys]] found out.
-pub fn Call.caller(c: Call) -> Option<Caller> { c.who.clone() }
+pub fn Call.caller(c: Call) -> Option<Caller> { c.front.caller.clone() }
 
 /// The id of the caller, or nothing.
-pub fn Call.user(c: Call) -> str { match c.who { .Some(w) => w.id.clone(), .None => "" } }
+pub fn Call.user(c: Call) -> str { match c.front.caller { .Some(w) => w.id.clone(), .None => "" } }
 
 /// The id of the request, for logs.
-pub fn Call.id(c: Call) -> str { c.id.clone() }
+pub fn Call.id(c: Call) -> str { c.front.id.clone() }
 /// The nonce of the Content-Security-Policy, for inline scripts and styles.
-pub fn Call.nonce(c: Call) -> str { c.nonce.clone() }
+pub fn Call.nonce(c: Call) -> str { c.front.nonce.clone() }
 /// The language to answer in, when the [[Languages]] layer is there.
-pub fn Call.language(c: Call) -> str { c.language.clone() }
+pub fn Call.language(c: Call) -> str { c.front.language.clone() }
 
 /// A value of the session. Put [[Sessions]] or [[CookieSessions]] into the stack: without one of them
 /// a route that uses the session is answered with 500, and `std.Log` says why.
@@ -130,8 +126,8 @@ pub fn Call.work(mut c: Call, name: str, input: str) -> Result<str, Stop> {
 }
 
 priv fn Call.wait(mut c: Call, move w: Wait) -> Result<Waited, Stop> {
-    if c.at < c.waited.len() {
-        let got = c.waited[c.at].clone()
+    if c.at < c.front.waited.len() {
+        let got = c.front.waited[c.at].clone()
         c.at += 1
         return match got {
             .Done | .Results(_) => .Ok(got),
@@ -207,13 +203,9 @@ priv fn slot_of(pattern: str, name: str) -> u64 fails { NoSlot } {
     fail NoSlot {}
 }
 
-/// Decodes what stands in the path, by the rules of Blood's typed services.
-priv fn path_params(req: http.Request) -> Vec<str> fails { http.Answered } {
-    let out: Vec<str> = []
-    let n = req.param_count.to_u64()
-    let star = req.pattern.contains("*") || req.pattern.contains("...")
-    for i in 0..n { out.push(http.internal.path_param<str>(req, 0, i, if star && i + 1 == n { .Wildcard } else { .SegmentStrict })?) }
-    out
+/// Decodes a part of the path, by the rules of Blood's typed services.
+priv fn path_part(req: http.Request, i: u64, rest: bool) -> str fails { http.Answered } {
+    http.internal.path_param<str>(req, 0, i, if rest && i + 1 == req.param_count.to_u64() { .Wildcard } else { .SegmentStrict })?
 }
 
 /// The first field called `name` in `a=1&b=2`. Only that one is decoded.

@@ -167,8 +167,6 @@ pub service Waits default Waits.None {
     fn kept(key: str) -> Option<str>
     /// Has the request finished even when the client leaves.
     fn finish_alone()
-    /// The waits this request has finished, all at once. The next `wait` is a new one then.
-    fn finished() -> Vec<Waited>
     /// The rest is for the server. `clear` drops what the last request left.
     fn clear()
     fn inside() -> bool
@@ -190,7 +188,6 @@ pub layer Waits.None: Waits {
     fn keep(key: str, value: str) {}
     fn kept(key: str) -> Option<str> { .None }
     fn finish_alone() {}
-    fn finished() -> Vec<Waited> { [] }
     fn clear() {}
     fn inside() -> bool { false }
     fn enter(move r: Round) {}
@@ -224,7 +221,6 @@ pub layer Waits.Inline: Waits needs { Worker, std.sys.Clock, std.sys.Poll } {
     fn keep(key: str, value: str) {}
     fn kept(key: str) -> Option<str> { .None }
     fn finish_alone() {}
-    fn finished() -> Vec<Waited> { [] }
     fn clear() {}
     fn inside() -> bool { false }
     fn enter(move r: Round) {}

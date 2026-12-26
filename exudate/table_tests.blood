@@ -14,6 +14,7 @@ fn said(r: http.TestRes) -> str { r.body_text() catch { _ => "not text" } }
 fn page_routes() -> exudate.Table {
     exudate
         .get("/hello/{name}") { c => c.text("Hello, ${c.path("name")}!") }
+        .get("/rest/{a}/*tail") { c => c.text("${c.path("a")}: ${c.path("tail")}") }
         .get("/pairs/{a}/of/{b}") { c => c.text("${c.path("b")} ${c.path("a")} [${c.path("c")}]") }
         .get("/number/{n}") { c => c.text("${c.number("n")? + 1}") }
         .get("/query") { c => c.text("${c.query("q") ?? "none"}, ${c.query("n") ?? "none"}") }
@@ -70,6 +71,33 @@ test "functions answer requests" {
         let other = http.call_req(http.TestReq.delete("/hello/ada"))
         assert other.status == 405
         assert other.has_header("Allow")
+    }
+}
+
+test "the last part of a path can take all that is left" {
+    provide { exudate.Usual, exudate.Routes(page_routes()) } {
+        assert body(get("/rest/one/two/three")) == "one: two/three"
+        assert body(get("/rest/one/a%20b/c")) == "one: a b/c"
+        assert get("/rest/one/two/%2e%2e/three").status >= 400
+        assert get("/rest/one/two%00/three").status >= 400
+    }
+}
+
+test "a session is lent and leaves nothing behind" {
+    provide { exudate.Session.Live } {
+        assert exudate.Session.swap(exudate.SessionState {}).values.len() == 0
+        exudate.Session.set("a", "1")
+        let one = exudate.Session.swap(exudate.SessionState {})
+        assert one.get("a") == .Some("1")
+        assert exudate.Session.get("a") is .None
+        assert exudate.Session.swap(move one).values.len() == 0
+        assert exudate.Session.get("a") == .Some("1")
+        assert exudate.Session.swap(exudate.SessionState {}).values.len() == 1
+        exudate.Session.renew()
+        assert exudate.Session.swap(exudate.SessionState {}).renew
+        exudate.Session.destroy()
+        assert exudate.Session.swap(exudate.SessionState {}).destroyed
+        assert !exudate.Session.swap(exudate.SessionState {}).destroyed
     }
 }
 
@@ -259,14 +287,16 @@ fn waiting() -> exudate.StateTable<Wishes> {
 }
 
 test "functions wait, and run again from their start" {
-    provide { std.sys.Host, exudate.Visit = exudate.Visit.Live, exudate.Waits.Inline, Doubler, std.Log.Null, exudate.Session.Live, Wishes.Routes(exudate.shared(Wishes {}), waiting()) } {
-        let r = get("/work/double")
-        assert body(r) == "abababab"
-        // Four runs, and the header of the last one only.
-        assert r.headers == "X-Runs: 4\r\n"
-        let bad = get("/work/other")
-        assert bad.status == 502
-        assert !body(bad).contains("secret")
+    provide { std.sys.Host, exudate.Visit.Live } {
+        provide { exudate.Waits.Inline, Doubler, std.Log.Null, exudate.Session.Live, Wishes.Routes(exudate.shared(Wishes {}), waiting()) } {
+            let r = get("/work/double")
+            assert body(r) == "abababab"
+            // Four runs, and the header of the last one only.
+            assert r.headers == "X-Runs: 4\r\n"
+            let bad = get("/work/other")
+            assert bad.status == 502
+            assert !body(bad).contains("secret")
+        }
     }
 }
 

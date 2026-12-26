@@ -64,8 +64,26 @@ pub fn check<T: exudate.kit.Valid>(input: T) needs { Visit } fails { Invalid } {
 
 priv struct Seen { id: str = "", nonce: str = "", caller: Option<Caller> = .None, language: str = "", last: str = "", issues: Vec<exudate.kit.Issue> = [] }
 
-/// Also provides [[Waits]].
-pub layer Visit.Live: Visit, Waits {
+/// What a function route gets of a request, in one step.
+pub struct Front {
+    priv id: str = "",
+    priv nonce: str = "",
+    priv caller: Option<Caller> = .None,
+    priv language: str = "",
+    priv issues: Vec<exudate.kit.Issue> = [],
+    /// The waits the request has finished. The next `Waits.wait` is a new one then.
+    priv waited: Vec<Waited> = [],
+}
+
+/// Lends what [[Visit]] knows to a function route, for [[Routes]]. Nothing is copied. [[Visit.Live]] provides it.
+pub service Lend {
+    fn take() -> Front
+    /// Gives it back, for the layers around the function.
+    fn give(move f: Front)
+}
+
+/// Also provides [[Waits]] and [[Lend]].
+pub layer Visit.Live: Visit, Waits, Lend {
     let now: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
     fn id() -> str { now.with { s => s.id.clone() } }
     fn nonce() -> str { now.with { s => s.nonce.clone() } }
@@ -90,6 +108,30 @@ pub layer Visit.Live: Visit, Waits {
         now.with { mut s => s.language = move language }
     }
     fn swap_issues(move issues: Vec<exudate.kit.Issue>) -> Vec<exudate.kit.Issue> { now.with { mut s => std.mem.replace(mut s.issues, move issues) } }
+
+    fn take() -> Front {
+        let f = now.with { mut s =>
+            Front {
+                id: std.mem.take(mut s.id), nonce: std.mem.take(mut s.nonce), caller: std.mem.take(mut s.caller), language: std.mem.take(mut s.language),
+            }
+        }
+        if within.load(.Relaxed) {
+            f.waited = desk.with { mut d =>
+                d.round.at = d.round.past.len()
+                [ p.got.clone() for p in d.round.past ]
+            }
+        }
+        f
+    }
+    fn give(move f: Front) {
+        now.with { mut s =>
+            s.id = std.mem.take(mut f.id)
+            s.nonce = std.mem.take(mut f.nonce)
+            s.caller = std.mem.take(mut f.caller)
+            s.language = std.mem.take(mut f.language)
+            if f.issues.len() > 0 { s.issues = std.mem.take(mut f.issues) }
+        }
+    }
 
     let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new<Desk>(Desk {})
     // Looked at for every request, so they are outside of the lock.
@@ -125,13 +167,6 @@ pub layer Visit.Live: Visit, Waits {
     fn finish_alone() {
         used.store(true, .Relaxed)
         desk.with { mut d => d.round.alone = true }
-    }
-    fn finished() -> Vec<Waited> {
-        if !within.load(.Relaxed) { return [] }
-        desk.with { mut d =>
-            d.round.at = d.round.past.len()
-            [ p.got.clone() for p in d.round.past ]
-        }
     }
     fn clear() {
         if !used.load(.Relaxed) { return }

@@ -8,7 +8,7 @@
 ///     } { exudate.run() }
 namespace exudate
 
-pub struct Row { priv method: http.Method, priv path: str, priv run: fn(mut Call) -> Result<(), Stop> }
+pub struct Row { priv method: http.Method, priv path: str, priv rest: bool, priv run: fn(mut Call) -> Result<(), Stop> }
 
 /// Paths and the functions that answer them.
 pub struct Table { priv rows: Vec<Row> = [] }
@@ -24,7 +24,7 @@ pub fn Table.delete(move t: Table, path: str, run: fn(mut Call) -> Result<(), St
 
 /// A route for any method.
 pub fn Table.on(move t: Table, method: http.Method, path: str, run: fn(mut Call) -> Result<(), Stop>) -> Table {
-    t.rows.push(Row { method, path: path.clone(), run })
+    t.rows.push(Row { method, path: path.clone(), rest: takes_rest(path), run })
     t
 }
 
@@ -35,7 +35,7 @@ pub fn Table.under(move t: Table, prefix: str, move other: Table) -> Table {
 }
 
 /// Adds the routes of a [[Table]] to an app that has others, such as those of a typed service.
-pub layer AlsoRoutes(move table: Table): http.App needs { http.App, Visit, Waits, Session, std.Log } {
+pub layer AlsoRoutes(move table: Table): http.App needs { http.App, Lend, Waits, Session, std.Log } {
     /// The ids below it belong to the others.
     let first: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -47,28 +47,32 @@ pub layer AlsoRoutes(move table: Table): http.App needs { http.App, Visit, Waits
     fn handle(mut req: http.Request) -> http.Response {
         let n = first.load(.Relaxed)
         if req.route_id == http.NO_ROUTE || req.route_id < n || (req.route_id - n).to_u64() >= table.rows.len() { return http.App.handle(mut req) }
-        let run = table.rows[(req.route_id - n).to_u64()].run
-        let c = open_call(mut req)
+        let i = (req.route_id - n).to_u64()
+        let run = table.rows[i].run
+        let c = empty_call(req)
+        open_call(mut c, mut req, table.rows[i].rest)
         if c.reply is .None { loop { if c.over(run(mut c)) { break } } }
-        close_call(move c, mut req)
+        close_call(mut c, mut req)
     }
 }
 
 /// Answers with a [[Table]], as the whole app.
-pub layer Routes(move table: Table): http.App needs { Visit, Waits, Session, std.Log } {
+pub layer Routes(move table: Table): http.App needs { Lend, Waits, Session, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..table.rows.len() { b.add(table.rows[i].method, table.rows[i].path, i.to_u32())? }
     }
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(r) { return r }
-        let run = table.rows[req.route_id.to_u64()].run
-        let c = open_call(mut req)
+        let i = req.route_id.to_u64()
+        let run = table.rows[i].run
+        let c = empty_call(req)
+        open_call(mut c, mut req, table.rows[i].rest)
         if c.reply is .None { loop { if c.over(run(mut c)) { break } } }
-        close_call(move c, mut req)
+        close_call(mut c, mut req)
     }
 }
 
-pub struct StateRow<S: Discard> { priv method: http.Method, priv path: str, priv run: fn(mut S, mut Call) -> Result<(), Stop> }
+pub struct StateRow<S: Discard> { priv method: http.Method, priv path: str, priv rest: bool, priv run: fn(mut S, mut Call) -> Result<(), Stop> }
 
 /// A [[Table]] whose functions share a value, see [[State]].
 pub struct StateTable<S: Discard> { priv rows: Vec<StateRow<S>> = [] }
@@ -86,7 +90,7 @@ pub fn StateTable.delete<S>(move t: StateTable<S>, path: str, run: fn(mut S, mut
 
 /// A route for any method.
 pub fn StateTable.on<S>(move t: StateTable<S>, method: http.Method, path: str, run: fn(mut S, mut Call) -> Result<(), Stop>) -> StateTable<S> {
-    t.rows.push(StateRow<S> { method, path: path.clone(), run })
+    t.rows.push(StateRow<S> { method, path: path.clone(), rest: takes_rest(path), run })
     t
 }
 
@@ -106,7 +110,7 @@ pub fn StateTable.under<S>(move t: StateTable<S>, prefix: str, move other: State
 ///
 /// One request at a time has the value, so its functions change it as they like.
 @deriver(derive_state, outputs: ["layer {T}.Routes", "fn {T}.get", "fn {T}.post", "fn {T}.put", "fn {T}.patch", "fn {T}.delete"], uses: [
-    http.App, StateTable, Call, Stop, std.Result, std.Option, std.sync.Shared, std.sync.Mutex, Visit, Waits, Session, std.Log,
+    http.App, StateTable, Call, Stop, std.Result, std.Option, std.sync.Shared, std.sync.Mutex, Lend, Waits, Session, std.Log,
     exudate.internal.state_routes, exudate.internal.state_answer, exudate.internal.begin,
 ])
 pub trait State {}
@@ -123,7 +127,7 @@ priv fn state_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let state = std.meta.named_ty(mut b, s.target)
     let table = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "exudate.StateTable")?, args: [state] })
     let needs: Vec<std.meta.Ty> = []
-    for name in ["exudate.Visit", "exudate.Waits", "exudate.Session", "std.Log"] { needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, name)?)) }
+    for name in ["exudate.Lend", "exudate.Waits", "exudate.Session", "std.Log"] { needs.push(std.meta.named_ty(mut b, std.meta.declared_use(s, name)?)) }
     let routes = std.meta.declared_use(s, "exudate.internal.state_routes")?
     let answer = std.meta.declared_use(s, "exudate.internal.state_answer")?
     let maybe = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Option")?, args: [state] })
@@ -185,12 +189,14 @@ pub fn exudate.internal.state_routes<S>(table: StateTable<S>, mut b: http.Router
     for i in 0..table.rows.len() { b.add(table.rows[i].method, table.rows[i].path, i.to_u32())? }
 }
 
-pub fn exudate.internal.state_answer<S: std.Portable + std.Storable>(kept: std.sync.Shared<std.sync.Mutex<Option<S>>>, table: StateTable<S>, mut req: http.Request) -> http.Response needs { Visit, Waits, Session, std.Log } {
+pub fn exudate.internal.state_answer<S: std.Portable + std.Storable>(kept: std.sync.Shared<std.sync.Mutex<Option<S>>>, table: StateTable<S>, mut req: http.Request) -> http.Response needs { Lend, Waits, Session, std.Log } {
     if http.unmatched_response(req) is .Some(r) { return r }
-    let run = table.rows[req.route_id.to_u64()].run
-    let c = open_call(mut req)
+    let i = req.route_id.to_u64()
+    let run = table.rows[i].run
+    let c = empty_call(req)
+    open_call(mut c, mut req, table.rows[i].rest)
     // Out of the lock while the function has it, because a lock cannot lend it to a stored function.
-    if c.answered() { return close_call(move c, mut req) }
+    if c.answered() { return close_call(mut c, mut req) }
     let now = kept.with_mutex { mut k => std.mem.take(mut k) }
     match move now {
         .Some(s) => {
@@ -199,26 +205,28 @@ pub fn exudate.internal.state_answer<S: std.Portable + std.Storable>(kept: std.s
         }
         .None => { let _ = c.send(http.Response.status(503)) }
     }
-    close_call(move c, mut req)
+    close_call(mut c, mut req)
 }
 
+/// A call whose request is still to come: [[open_call]] swaps it in, so that it is copied only once.
+priv fn empty_call(req: http.Request) -> Call { Call { req: http.Request.from_wire(req.wire(), std.bytes.Bytes.new()) } }
+
 /// What a function needs to know about a request. It has a reply already when the path is not allowed.
-priv fn open_call(mut req: http.Request) -> Call needs { Visit, Waits, Session } {
-    let refusal: Option<http.Response> = .None
-    let params: Vec<str> = []
-    if req.param_count > 0 {
-        params = path_params(req) catch { http.Answered { answer } => {
-            refusal = .Some(answer)
-            []
-        } }
-    }
-    Call {
-        req: std.mem.replace(mut req, http.Request.from_wire(req.wire(), std.bytes.Bytes.new())),
-        params, reply: refusal,
-        who: Visit.caller(), id: Visit.id(), nonce: Visit.nonce(), language: Visit.language(),
-        waited: Waits.finished(), state: Session.swap(SessionState {}),
+priv fn open_call(mut c: Call, mut req: http.Request, rest: bool) needs { Lend, Session } {
+    std.mem.swap(mut c.req, mut req)
+    c.front = Lend.take()
+    c.state = Session.swap(SessionState {})
+    let n = c.req.param_count.to_u64()
+    if n > 0 {
+        try {
+            c.first = path_part(c.req, 0, rest)?
+            for i in 1..n { c.others.push(path_part(c.req, i, rest)?) }
+        } catch { http.Answered { answer } => c.reply = .Some(answer) }
     }
 }
+
+/// Whether the last part of a path takes all that is left, slashes too.
+priv fn takes_rest(path: str) -> bool { path.contains("*") || path.contains("...") }
 
 pub fn Call.answered(c: Call) -> bool { c.reply is .Some(_) }
 
@@ -227,7 +235,7 @@ priv fn Call.over(mut c: Call, got: Result<(), Stop>) -> bool needs { Waits } {
     if std.mem.take(mut c.ask) is .Some(w) {
         let past = Waits.wait(w)
         if past is .Parked { return true }
-        c.waited.push(move past)
+        c.front.waited.push(move past)
         c.at = 0
         c.reply = .None
         c.lines = ""
@@ -238,16 +246,16 @@ priv fn Call.over(mut c: Call, got: Result<(), Stop>) -> bool needs { Waits } {
 }
 
 /// Gives back what the request brought, and the reply.
-priv fn close_call(move c: Call, mut req: http.Request) -> http.Response needs { Visit, Session, std.Log } {
+priv fn close_call(mut c: Call, mut req: http.Request) -> http.Response needs { Lend, Session, std.Log } {
     let r = std.mem.take(mut c.reply) ?? http.Response.no_content()
-    let _ = Session.swap(std.mem.replace(mut c.state, SessionState {}))
+    // Without a sessions layer there is nothing to give back.
+    if c.state.started > 0 { let _ = Session.swap(std.mem.replace(mut c.state, SessionState {})) }
     if c.no_session {
         std.Log.error("a route uses the session, and no Sessions layer is in the stack")
         r = http.Response.status(500)
     }
-    if c.issues.len() > 0 { let _ = Visit.swap_issues(std.mem.take(mut c.issues)) }
+    Lend.give(std.mem.replace(mut c.front, Front {}))
     if c.lines.len() > 0 { r.headers.push(c.lines) }
-    let Call { req: back, .. } = move c
-    req = move back
+    std.mem.swap(mut c.req, mut req)
     r
 }

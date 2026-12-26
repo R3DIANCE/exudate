@@ -58,12 +58,29 @@ pub fn SessionState.destroy(mut s: SessionState) {
 
 pub layer Session.Live: Session {
     let now: std.sync.Mutex<SessionState> = std.sync.Mutex.new<SessionState>(SessionState {})
+    /// A sessions layer has put something in, or a handler has without one.
+    let filled: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     fn get(key: str) -> Option<str> { now.with { s => s.get(key) } }
-    fn set(key: str, value: str) { now.with { mut s => s.set(key, value) } }
+    fn set(key: str, value: str) {
+        filled.store(true, .Relaxed)
+        now.with { mut s => s.set(key, value) }
+    }
     fn take(key: str) -> Option<str> { now.with { mut s => s.take(key) } }
-    fn renew() { now.with { mut s => s.renew() } }
-    fn destroy() { now.with { mut s => s.destroy() } }
-    fn swap(move state: SessionState) -> SessionState { now.with { mut s => std.mem.replace(mut s, move state) } }
+    fn renew() {
+        filled.store(true, .Relaxed)
+        now.with { mut s => s.renew() }
+    }
+    fn destroy() {
+        filled.store(true, .Relaxed)
+        now.with { mut s => s.destroy() }
+    }
+    fn swap(move state: SessionState) -> SessionState {
+        // Function routes ask for every request, so an app without sessions is spared the lock.
+        let full = state.started > 0 || state.changed || state.destroyed || state.values.len() > 0
+        if !full && !filled.load(.Relaxed) { return state }
+        filled.store(full, .Relaxed)
+        now.with { mut s => std.mem.replace(mut s, move state) }
+    }
 }
 
 /// Sessions in memory, at most `room` of them. When it is full, one goes that was not used lately.
