@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       rounds: { default: "5" }
+      paths: { default: "/baseline11?a=13&b=42 /json/50 /json/400 /json/2000" }
       ways: { description: "What takes turns: std, poll or ring, each with @COMMIT", default: "std@main poll@main ring@main" }
 permissions: { contents: read }
 env: { BLOOD: 0.0.23 }
@@ -35,13 +36,13 @@ jobs:
           for round in $(seq ${{ inputs.rounds }}); do
             for way in $(printf '%s\n' ${{ inputs.ways }} | shuf); do
               port=$((port + 1)); taskset -c 0,1 ../built/${way#*@} $port data.json ${way%@*} & p=$!; sleep 1
-              for path in "/baseline11?a=13&b=42" "/json/50" "/json/400" "/json/2000"; do
-                a=$(awk '{print $14+$15}' /proc/$p/stat)
+              for path in ${{ inputs.paths }}; do
+                a=($(awk '{print $14, $15, $10}' /proc/$p/stat))
                 taskset -c 2,3 wrk -t2 -c64 -d4s --latency "http://127.0.0.1:$port$path" > wrk.txt
-                b=$(awk '{print $14+$15}' /proc/$p/stat)
+                b=($(awk '{print $14, $15, $10}' /proc/$p/stat))
                 n=$(grep -oE '[0-9]+ requests in' wrk.txt | cut -d' ' -f1)
                 size=$(curl -s "http://127.0.0.1:$port$path" | wc -c)
-                echo "R $size $way $((n / 4)) $(( (b - a) * 10000000 / n )) $(grep -E '^ +(50|99)%' wrk.txt | tr -d ' ' | sed 's/.*%//' | paste -sd ' ')"
+                echo "R $size $way $((n / 4)) $(( (b[0] - a[0]) * 10000000 / n )) $(( (b[1] - a[1]) * 10000000 / n )) $(( (b[2] - a[2]) * 100 / n )) $(grep -E '^ +(50|99)%' wrk.txt | tr -d ' ' | sed 's/.*%//' | paste -sd ' ')"
               done
               kill $p; wait $p || true
             done
@@ -53,5 +54,5 @@ jobs:
               for way in sorted({r[1] for r in rows}):
                   x = [r for r in rows if int(r[0]) == size and r[1] == way]
                   n = [int(r[2]) for r in x]
-                  print(f"{size:7} bytes  {way:14.14} {st.median(n):9,.0f} requests/s ({min(n):,} to {max(n):,}), {st.median(int(r[3]) for r in x) / 1000:.1f} us each, half within {[r[4] for r in x]}, 99% within {[r[5] for r in x]}")
+                  print(f"{size:7} bytes  {way:14.14} {st.median(n):9,.0f} requests/s ({min(n):,} to {max(n):,}), {st.median(int(r[3]) for r in x) / 1000:.1f} us each and {st.median(int(r[4]) for r in x) / 1000:.1f} in the system, {st.median(int(r[5]) for r in x) / 100} page faults, half within {[r[6] for r in x]}, 99% within {[r[7] for r in x]}")
           P
