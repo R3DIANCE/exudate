@@ -58,16 +58,28 @@ Each was compared in the same job.
 | No timer per connection until one is needed | baseline +1%, within the noise | yes, less work |
 | The benchmark app built with `--opt 3 --lto thin` | baseline +1.8%, latency-10k 26.0 to 24.2 us | yes |
 
-io_uring does not win everywhere. Requests/s by size of the reply, [run 51873939856](https://github.com/R3DIANCE/exudate/actions/runs/51873939856), AMD EPYC 7763:
+### What 0.3.0 adds
 
-| Reply | Blood's loop | exudate, epoll | exudate, io_uring |
+The points and tables on this page are those of 0.2.0. Since then, each measured in one job with what it is compared to:
+
+| Change | Before | After | blood-http |
 | --- | --- | --- | --- |
-| 2 B | 149,528 | 153,462 | 156,607 |
-| 8 KB | 43,553 | 38,980 | 44,544 |
-| 68 KB | 6,308 | 6,986 | 6,345 |
-| 341 KB | 1,254 | 1,082 | 1,260 |
+| `json`: `exudate.kit.Json` writes replies straight into text | 11,740 requests/s | 28,780 requests/s | 34,300 requests/s |
+| `json` again: strings are copied eight bytes at a time ([run 51946530959](https://github.com/R3DIANCE/exudate/actions/runs/51946530959)) | 19,763 | 21,458 | 10% faster than exudate |
+| `json-comp` at 128: gzip at level 1 is preferred to zstd | 19,570 requests/s | 37,520 requests/s | not served |
 
-At 68 KB epoll is 10% faster. At 341 KB io_uring has a p99 of about 88 ms against 55 ms for Blood's loop. `ServeConfig { system: .Poll }` selects epoll.
+Tried and dropped: sending and sleeping in one system call (no better latency, baseline 4% slower), and sending every reply during a turn (p99 of `json` 5 to 15 times as long). Only replies of 32 KB or more go out during a turn.
+
+Size of the reply, median of five rounds, requests/s and p99, [run 51948168451](https://github.com/R3DIANCE/exudate/actions/runs/51948168451), 64 connections:
+
+| Reply | Blood's loop | exudate, epoll | exudate 0.2.0, io_uring | exudate 0.3.0, io_uring |
+| --- | --- | --- | --- | --- |
+| 2 B | 151,053, 0.6 ms | 153,970, 0.7 ms | 155,363, 0.5 ms | 155,950, 0.4 ms |
+| 8 KB | 43,468, 1.9 ms | 39,126, 3.5 ms | 44,380, 2.3 ms | 44,399, 2.5 ms |
+| 68 KB | 6,161, 11.5 ms | 7,064, 18.7 ms | 6,156, 18.2 ms | 7,125, 10.2 ms |
+| 341 KB | 1,244, 55.8 ms | 1,277, 83.3 ms | 1,239, 89.4 ms | 1,078, 65.9 ms |
+
+At 341 KB 0.3.0 gives up 13% of the throughput for a quarter less p99: clients take turns, where one used to get its whole reply first. `ServeConfig { system: .Poll }` selects epoll.
 
 ### What it says about the published ranking
 
