@@ -150,7 +150,9 @@ test "there is a limit to connections" {
                     let a = fork { bodies(talk(port, last_for("/nap/200"))) }
                     let b = fork { bodies(talk(port, last_for("/nap/200"))) }
                     std.sys.Clock.sleep(std.time.millis(80))
-                    same(mut wrong, bodies(talk(port, last_for("/fast/1"))), if queue { "f1" } else { "" })
+                    let third = bodies(talk(port, last_for("/fast/1")))
+                    // One that is turned away may see that as an error.
+                    yes(mut wrong, if queue { third == "f1" } else { third == "" || third.starts_with("<") }, "the third got $third")
                     same(mut wrong, a.join_ok(), "n200")
                     same(mut wrong, b.join_ok(), "n200")
                 }

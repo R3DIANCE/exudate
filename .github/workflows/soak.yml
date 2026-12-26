@@ -6,6 +6,7 @@ on:
       cases: { description: "Damaged inputs that every server must answer alike", default: "200000" }
       minutes: { description: "How long good and bad clients use a server", default: "45" }
       ways: { description: "JSON list of servers to use for long", default: '["ring","poll"]' }
+      repeat: { description: "How often the tests run on a busy machine", default: "20" }
       seed: { description: "Repeats a run", default: "" }
 permissions: { contents: read }
 env: { BLOOD: 0.0.23, SEED: "${{ inputs.seed }}" }
@@ -49,3 +50,19 @@ jobs:
       - uses: actions/checkout@v4
       - *build
       - run: python3 arena/soak.py soak ./server dataset.json ${{ inputs.minutes }} ${{ matrix.way }}
+  # The tests of the loops again and again, on a machine that is busy.
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - *build
+      - run: |
+          export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=/usr/bin/clang-18
+          for i in 1 2 3; do (while true; do :; done) & done
+          bad=0
+          for i in $(seq ${{ inputs.repeat }}); do
+            BLOOD_NO_VERDICT_CACHE=1 blood test exudate > out.txt 2>&1 || { bad=$((bad + 1)); grep -aE -A4 "^  fail|blood failure" out.txt; }
+          done
+          tail -1 out.txt; echo "$bad of ${{ inputs.repeat }} rounds failed"
+          kill $(jobs -p); exit $bad

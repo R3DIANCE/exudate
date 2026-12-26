@@ -96,12 +96,15 @@ layer Hands: exudate.Worker needs { Tally, std.sys.Clock } {
 /// Sends `text` on a connection of its own and returns all that comes back until it is closed.
 fn talk(port: u16, text: str) -> str needs { std.sys.Net } {
     let got = std.bytes.Bytes.new()
+    let step = "connect"
     try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
         defer std.sys.Net.close_quiet(move fd)
+        step = "send"
         std.sys.Net.send(fd, text)?
+        step = "receive"
         while std.sys.Net.recv_upto(fd, mut got, 65_536)? > 0 {}
-    } catch { _ => {} }
+    } catch { e => return "${std.text.from_utf8_lossy(got.view_of())}<$step failed: ${e.kind}>" }
     std.text.from_utf8_lossy(got.view_of())
 }
 
@@ -123,6 +126,11 @@ fn bodies(text: str) -> str {
     let out: Vec<str> = []
     for part in text.split("HTTP/1.1 ") {
         if part.len() == 0 { continue }
+        if part.starts_with("<") {
+            // It broke off, see `talk`.
+            out.push(part.clone())
+            continue
+        }
         let status = part[..3].clone()
         let cut = std.text.find(part, "\r\n\r\n") ?? 0
         let body = part[cut + 4..].clone()
