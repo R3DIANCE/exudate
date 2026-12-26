@@ -49,7 +49,7 @@ priv fn RunConfig.door(c: RunConfig) -> std.os.Fd needs { std.sys.Net, std.Log }
 }
 
 /// Hands on the result, and says to `std.Log` what went wrong.
-priv fn said<T>(move r: Result<T, ServeError>) -> T needs { std.Log } fails { ServeError } {
+priv fn said<T: ?Discard>(move r: Result<T, ServeError>) -> T needs { std.Log } fails { ServeError } {
     match move r {
         .Ok(v) => v,
         .Err(e) => {
