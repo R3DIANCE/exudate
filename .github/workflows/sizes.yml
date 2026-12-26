@@ -34,7 +34,8 @@ jobs:
         env: { PATHS: "${{ inputs.paths }}" }
         run: |
           lscpu | grep "Model name"; port=9000
-          for round in $(seq ${{ inputs.rounds }}); do
+          # A server that is left over would keep the step waiting.
+          trap "pkill -P $$ || true" EXIT; for round in $(seq ${{ inputs.rounds }}); do
             for way in $(printf '%s\n' ${{ inputs.ways }} | shuf); do
               port=$((port + 1)); taskset -c 0,1 ../built/${way#*@} $port data.json ${way%@*} & p=$!; sleep 1
               for path in $PATHS; do
