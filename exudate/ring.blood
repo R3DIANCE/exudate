@@ -15,6 +15,9 @@ priv const DOORS: u64 = 8
 priv const MOST_RESULTS: u64 = 4_096
 /// Bytes that may arrive while the client does not read its replies.
 priv const UNREAD: u64 = 262_144
+/// Nanoseconds that a finished reply may wait for those of others. Handlers that take long would hold
+/// it up, and with it what is left of a reply that did not fit into the socket.
+priv const TOGETHER_NS: u64 = 300_000
 
 /// The ring, and what belongs to the loop and not to a seat.
 priv struct Rig {
@@ -26,6 +29,11 @@ priv struct Rig {
     /// Something was handed over to be sent. That is mostly done as it is submitted, so there is news
     /// at once, and no need to set a timer first.
     sends: bool = false,
+    /// When the ring was last given its work, by the clock.
+    given: u64 = 0,
+    /// Results that were looked at but wait for their turn, from `next` on.
+    later: Vec<std.sys.UringCqe> = [],
+    next: u64 = 0,
 }
 
 /// False when there is no ring here, and nothing was served.
@@ -87,11 +95,16 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
         let rc = ring.submit_and_wait(least)
         if rc < 0 && !(rc == -std.os.EINTR || rc == -std.os.EAGAIN || rc == -std.os.EBUSY || rc == -std.os.ENOMEM) { fail std.sys.io_of(-rc, "io_uring") }
         now = dates.now()
+        rig.given = std.sys.Clock.now()
         let turn = std.mem.replace(mut rig.again, [])
         for i in turn { attend(mut f, i, now, mut ring, mut rig) }
         let seen: u64 = 0
         while seen < MOST_RESULTS {
-            let e = ring.pop_cqe()
+            if rig.sends && std.sys.Clock.now() - rig.given > TOGETHER_NS {
+                now = dates.now()
+                hand_over(mut f, now, mut ring, mut rig)
+            }
+            let e = rig.take(mut ring)
             if !e.ok { break }
             seen += 1
             let i = http.uring.slot(e.user_data)
@@ -126,6 +139,32 @@ priv fn ring_turns(listener: std.os.Fd, options: http.ServeOptions, mut f: Floor
             if f.ring_out(i, now) { attend(mut f, i, now, mut ring, mut rig) } else { part_with(mut f, i, now, mut ring) }
         }
     }
+}
+
+/// The next result.
+fn Rig.take(mut r: Rig, mut ring: std.sys.Uring) -> std.sys.UringCqe {
+    if r.next < r.later.len() {
+        r.next += 1
+        return r.later[r.next - 1]
+    }
+    if r.next > 0 {
+        r.later.clear()
+        r.next = 0
+    }
+    ring.pop_cqe()
+}
+
+/// Gives the ring what there is to send in the middle of a turn. Sends that are done come before all
+/// else, because the rest of a long reply may follow.
+priv fn hand_over(mut f: Floor, now: http.Now, mut ring: std.sys.Uring, mut rig: Rig) needs { http.App, Waits, Crew, std.sys.Clock, std.sys.Net } {
+    rig.sends = false
+    let _ = ring.submit_and_wait(0)
+    while true {
+        let e = ring.pop_cqe()
+        if !e.ok { break }
+        if http.uring.tag(e.user_data) == TAG_SEND { did_send(mut f, http.uring.slot(e.user_data), e, now, mut ring, mut rig) } else { rig.later.push(e) }
+    }
+    rig.given = std.sys.Clock.now()
 }
 
 /// Lets the kernel take the next connections.
